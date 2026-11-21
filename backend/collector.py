@@ -50,7 +50,23 @@ class Collector:
                     self._swarm_manager_host = host.name
                     self._swarm_autodiscover_enabled = True
                     logger.info("Swarm auto-discovery enabled via manager", manager=host.name)
-    
+
+    def metrics_host_names(self) -> Dict[str, List[str]]:
+        """Each name a host is shown under -> the names its metrics are stored as.
+
+        Agents report as their node hostname (AGENT_AGENT_ID={{.Node.Hostname}}),
+        which for the Swarm manager differs from its configured name ("server-b"
+        vs "swarm-manager"). The UI shows that node under its real hostname (Swarm
+        task listing) or under the configured name (per-host fallback), so both
+        look up the agent's rows first, then the backend collector's own.
+        """
+        names = {name: [name] for name in self.clients}
+        manager, real = self._swarm_manager_host, self._swarm_manager_hostname
+        if manager and real and real != manager:
+            names[manager] = [real, manager]
+            names[real] = [real, manager]
+        return names
+
     async def start(self):
         """Start the collector background tasks."""
         if self._running:

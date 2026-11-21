@@ -59,18 +59,28 @@ async def get_hosts_metrics() -> Dict[str, Dict[str, Any]]:
     - cpu_percent, memory_percent, memory_used_mb, memory_total_mb
     - gpu_percent, gpu_memory_used_mb, gpu_memory_total_mb (if GPU available)
     - disk_total_gb, disk_used_gb, disk_percent
+
+    The Swarm manager is keyed both by its configured name and by its node
+    hostname, the one its agent reports under (see
+    Collector.metrics_host_names).
     """
+    names = api.collector.metrics_host_names()
+    stored = sorted({name for candidates in names.values() for name in candidates})
+
+    async def _latest(name: str):
+        # One host failing must not hide the others.
+        try:
+            return await api.logstore.get_latest_host_metrics(name)
+        except Exception as e:
+            logger.error("Failed to get host metrics", host=name, error=str(e))
+            return None
+
+    latest = dict(zip(stored, await asyncio.gather(*(_latest(name) for name in stored))))
     result = {}
-    
-    # Get latest host metrics from the log store
-    try:
-        for host_name in api.collector.clients.keys():
-            metrics = await api.logstore.get_latest_host_metrics(host_name)
-            if metrics:
-                result[host_name] = metrics
-    except Exception as e:
-        logger.error("Failed to get host metrics", error=str(e))
-    
+    for shown, candidates in names.items():
+        metrics = next((latest[name] for name in candidates if latest.get(name)), None)
+        if metrics:
+            result[shown] = metrics
     return result
 
 
