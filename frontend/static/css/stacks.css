@@ -700,6 +700,16 @@
     border-top: none;
 }
 
+/* Opened over the env editor modal. */
+.stack-env-secrets-modal {
+    z-index: 1001;
+}
+
+.stack-env-secrets-modal .env-secrets {
+    margin: 0;
+    max-height: 50vh;
+}
+
 .env-secret-key {
     font-family: var(--font-mono);
     color: var(--text-primary);

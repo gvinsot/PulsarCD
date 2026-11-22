@@ -64,9 +64,7 @@ test('the build secrets tab is offered without QA and edits .env.build', async (
     await e.context.editStackEnv('repo', false);
     assert.equal(e.get('stack-env-tab-qa').style.display, 'none');
     await e.context.switchStackEnvTab('build');
-    // The build file deploys no cluster secret: only .env asks for them.
-    assert.deepEqual(urls, ['/stacks/repo/env?env=prod', '/stacks/repo/env/secrets?env=prod',
-        '/stacks/repo/env?env=build']);
+    assert.deepEqual(urls, ['/stacks/repo/env?env=prod', '/stacks/repo/env?env=build']);
     assert.match(e.get('stack-env-title').textContent, /Edit \.env\.build: repo/);
     assert.match(e.get('stack-env-help').textContent, /never deployed/);
 });
@@ -268,40 +266,111 @@ function withSecrets(secrets, content = 'DB_PASSWORD=x\nAPI_TOKEN=y\n# OLD_KEY=z
         }
         return { data: { content, storage: { node: 'server-b', exists: true } } };
     });
-    return { ...e, calls, panel: () => e.get('stack-env-secrets') };
+    return {
+        ...e, calls,
+        panel: () => e.get('stack-env-secrets'),
+        modal: () => e.get('stack-env-secrets-modal'),
+        button: () => e.get('stack-env-secrets-btn'),
+    };
 }
 
-test('each variable with a secret on the cluster offers to delete it', async () => {
+test('opening the editor neither lists nor loads the cluster secrets', async () => {
+    const e = withSecrets([{ name: 'repo_DB_PASSWORD', key: 'DB_PASSWORD' }]);
+    await e.context.editStackEnv('repo', true);
+    await e.context.switchStackEnvTab('qa');
+    assert.ok(!e.calls.some(url => url.includes('/env/secrets')));
+    assert.equal(e.modal().classList.contains('active'), false);
+    assert.equal(e.panel().children.length, 0);
+    assert.equal(e.button().style.display, '');
+    assert.equal(e.button().disabled, false);
+});
+
+test('the Secrets button opens a modal listing each variable with a cluster secret', async () => {
     const e = withSecrets([
         { name: 'repo_API_TOKEN', key: 'API_TOKEN' },
         { name: 'repo_DB_PASSWORD', key: 'DB_PASSWORD' },
         { name: 'repo_OLD_KEY', key: 'OLD_KEY' },   // commented out: not offered
     ]);
     await e.context.editStackEnv('repo');
-    assert.ok(e.calls.includes('/stacks/repo/env/secrets?env=prod'));
-    assert.equal(e.panel().style.display, '');
+    await e.context.openStackEnvSecrets();
+    assert.deepEqual(e.calls.filter(url => url.includes('/env/secrets')),
+        ['/stacks/repo/env/secrets?env=prod']);
+    assert.equal(e.modal().classList.contains('active'), true);
+    assert.equal(e.get('stack-env-secrets-title').textContent, 'Cluster secrets of .env: repo');
     const rows = e.panel().children;
     assert.deepEqual(rows.map(r => r.children[0].textContent), ['API_TOKEN', 'DB_PASSWORD']);
     assert.equal(rows[1].children[2].attributes['data-click'], 'deleteStackEnvSecret');
     assert.equal(rows[1].children[2].attributes['data-args'], '["repo_DB_PASSWORD"]');
+    // The editor stays open underneath.
+    assert.equal(e.get('stack-env-modal').classList.contains('active'), true);
 });
 
-test('no panel when no variable of the file has a cluster secret, nor on the build tab', async () => {
+test('the secrets modal says so when no variable of the file has a cluster secret', async () => {
     const e = withSecrets([{ name: 'repo_OTHER_KEY', key: 'OTHER_KEY' }]);
     await e.context.editStackEnv('repo');
-    assert.equal(e.panel().style.display, 'none');
-    await e.context.switchStackEnvTab('build');
-    assert.equal(e.panel().style.display, 'none');
-    assert.ok(!e.calls.includes('/stacks/repo/env/secrets?env=build'));
+    await e.context.openStackEnvSecrets();
+    assert.equal(e.panel().children[0].textContent,
+        'No variable of .env has a secret on the cluster.');
 });
 
-test('qa tab lists the qa- secrets and the panel follows the tab', async () => {
+test('the build tab has no Secrets button and loads no cluster secret', async () => {
+    const e = withSecrets([{ name: 'repo_DB_PASSWORD', key: 'DB_PASSWORD' }]);
+    await e.context.editStackEnv('repo');
+    await e.context.switchStackEnvTab('build');
+    assert.equal(e.button().style.display, 'none');
+    await e.context.openStackEnvSecrets();
+    assert.equal(e.modal().classList.contains('active'), false);
+    assert.ok(!e.calls.some(url => url.includes('/env/secrets')));
+    await e.context.switchStackEnvTab('prod');
+    assert.equal(e.button().style.display, '');
+});
+
+test('the Secrets button is disabled while the file cannot be read', async () => {
+    const e = editor(async url => url.endsWith('=qa')
+        ? { error: 'Host unavailable' } : response('prod-host'));
+    await e.context.editStackEnv('repo', true);
+    assert.equal(e.get('stack-env-secrets-btn').disabled, false);
+    await e.context.switchStackEnvTab('qa');
+    assert.equal(e.get('stack-env-secrets-btn').disabled, true);
+});
+
+test('qa tab lists the qa- secrets of its own file', async () => {
     const e = withSecrets([{ name: 'qa-repo_DB_PASSWORD', key: 'DB_PASSWORD' }]);
     await e.context.editStackEnv('repo', true);
     await e.context.switchStackEnvTab('qa');
+    await e.context.openStackEnvSecrets();
     assert.ok(e.calls.includes('/stacks/repo/env/secrets?env=qa'));
+    assert.equal(e.get('stack-env-secrets-title').textContent, 'Cluster secrets of .env.qa: repo');
     assert.equal(e.panel().children[0].children[1].textContent,
         'exists on the cluster as qa-repo_DB_PASSWORD');
+});
+
+test('the secrets are read again at each opening and closing the editor closes them', async () => {
+    const e = withSecrets([{ name: 'repo_DB_PASSWORD', key: 'DB_PASSWORD' }]);
+    await e.context.editStackEnv('repo');
+    await e.context.openStackEnvSecrets();
+    e.context.closeStackEnvSecretsModal();
+    assert.equal(e.modal().classList.contains('active'), false);
+    assert.equal(e.panel().children.length, 0);
+    assert.equal(e.get('stack-env-modal').classList.contains('active'), true);
+    await e.context.openStackEnvSecrets();
+    assert.equal(e.calls.filter(url => url.includes('/env/secrets')).length, 2);
+    e.context.closeStackEnvModal();
+    assert.equal(e.modal().classList.contains('active'), false);
+});
+
+test('a late secrets response after closing the modal is ignored', async () => {
+    let resolveSecrets;
+    const e = editor(url => url.includes('/env/secrets')
+        ? new Promise(resolve => { resolveSecrets = resolve; })
+        : Promise.resolve({ data: { content: 'DB_PASSWORD=x\n', storage: { node: 'b', exists: true } } }));
+    await e.context.editStackEnv('repo');
+    const opening = e.context.openStackEnvSecrets();
+    assert.equal(e.get('stack-env-secrets').children[0].textContent, 'Loading cluster secrets…');
+    e.context.closeStackEnvSecretsModal();
+    resolveSecrets({ data: { secrets: [{ name: 'repo_DB_PASSWORD', key: 'DB_PASSWORD' }] } });
+    await opening;
+    assert.equal(e.get('stack-env-secrets').children.length, 0);
 });
 
 test('deleting a secret calls the API and removes its row', async () => {
@@ -309,9 +378,10 @@ test('deleting a secret calls the API and removes its row', async () => {
     const deletes = [];
     e.context.apiDelete = async url => { deletes.push(url); return { success: true, message: 'removed' }; };
     await e.context.editStackEnv('repo');
+    await e.context.openStackEnvSecrets();
     await e.context.deleteStackEnvSecret('repo_DB_PASSWORD');
     assert.deepEqual(deletes, ['/stacks/repo/env/secrets/repo_DB_PASSWORD?env=prod']);
-    assert.equal(e.panel().style.display, 'none');
+    assert.match(e.panel().children[0].textContent, /No variable of \.env has a secret/);
     assert.deepEqual(e.notifications.at(-1), { type: 'success', message: 'removed' });
 });
 
@@ -319,8 +389,10 @@ test('a refused deletion keeps the row and reports Docker message', async () => 
     const e = withSecrets([{ name: 'repo_DB_PASSWORD', key: 'DB_PASSWORD' }]);
     e.context.apiDelete = async () => { throw new Error('secret is in use by service repo_web'); };
     await e.context.editStackEnv('repo');
+    await e.context.openStackEnvSecrets();
     await e.context.deleteStackEnvSecret('repo_DB_PASSWORD');
     assert.equal(e.panel().children.length, 1);
+    assert.equal(e.panel().children[0].children[0].textContent, 'DB_PASSWORD');
     assert.deepEqual(e.notifications.at(-1), { type: 'error', message: 'secret is in use by service repo_web' });
 });
 
@@ -330,6 +402,7 @@ test('cancelled confirmation deletes nothing', async () => {
     e.context.apiDelete = async () => { called = true; };
     e.context.confirm = () => false;
     await e.context.editStackEnv('repo');
+    await e.context.openStackEnvSecrets();
     await e.context.deleteStackEnvSecret('repo_DB_PASSWORD');
     assert.equal(called, false);
 });
@@ -337,6 +410,7 @@ test('cancelled confirmation deletes nothing', async () => {
 test('cluster listing failure is shown without blocking the editor', async () => {
     const e = withSecrets('not a swarm manager');
     await e.context.editStackEnv('repo');
+    await e.context.openStackEnvSecrets();
     assert.equal(e.panel().children[0].textContent, 'Cluster secrets unavailable: not a swarm manager');
     assert.equal(e.get('stack-env-save').disabled, false);
 });

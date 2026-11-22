@@ -123,7 +123,7 @@ async function switchStackEnvTab(env) {
         `Edit ${STACK_ENV_FILES[env].name}: ${state.repo}`;
     document.getElementById('stack-env-help').textContent = STACK_ENV_FILES[env].help;
     renderStackEnvStorage(state.files[env]);
-    renderStackEnvSecrets();
+    renderStackEnvSecretsButton();
 
     if (!state.files[env]) {
         textarea.value = 'Loading...';
@@ -145,6 +145,7 @@ async function switchStackEnvTab(env) {
 
     const file = state.files[env];
     renderStackEnvStorage(file);
+    renderStackEnvSecretsButton();
     // The history panel follows the tab: it lists the file now shown.
     if (state.historyOpen) renderStackEnvHistory();
     if (file.error) {
@@ -157,7 +158,6 @@ async function switchStackEnvTab(env) {
     textarea.disabled = false;
     saveBtn.disabled = false;
     textarea.focus();
-    await loadStackEnvSecrets(state, env);
 }
 
 async function saveStackEnv() {
@@ -182,10 +182,7 @@ async function saveStackEnv() {
             const savedMessage = result.message || `${STACK_ENV_FILES[env].name} saved successfully.`;
             file.content = file.saved = content;
             if (file.storage) file.storage.exists = true;
-            if (stackEnvState === state && state.active === env) {
-                renderStackEnvStorage(file);
-                renderStackEnvSecrets();
-            }
+            if (stackEnvState === state && state.active === env) renderStackEnvStorage(file);
             // Stay open while the other tab still holds unsaved edits.
             const unsaved = Object.entries(state.files).find(
                 ([name, f]) => name !== env && !f.error && f.content !== f.saved);
@@ -218,7 +215,7 @@ async function saveStackEnv() {
 function closeStackEnvModal() {
     stackEnvState = null;
     document.getElementById('stack-env-history').style.display = 'none';
-    document.getElementById('stack-env-secrets').style.display = 'none';
+    closeStackEnvSecretsModal();
     document.getElementById('stack-env-modal').classList.remove('active');
 }
 
@@ -322,10 +319,11 @@ async function loadStackEnvVersion(revision) {
 // ── Cluster secrets ────────────────────────────────────────────────────────
 // Deploying turns the sensitive variables of .env / .env.qa into Docker
 // secrets ("<stack>_<VAR>", "qa-<stack>_<VAR>") and then reuses them as they
-// are: a changed value only takes effect once the old secret is removed. For
-// each variable of the file that already has a secret on the cluster, the
-// editor offers to delete that secret; the next deploy recreates it from the
-// file. The build file never becomes cluster secrets.
+// are: a changed value only takes effect once the old secret is removed. The
+// editor does not list them up front: the footer's Secrets button opens, over
+// the editor, a modal listing the secrets of the tab shown, each with a delete
+// button; the next deploy recreates a deleted secret from the file. The build
+// file never becomes cluster secrets, so its tab has no Secrets button.
 
 const STACK_ENV_KEY_RE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/;
 
@@ -338,18 +336,43 @@ function _stackEnvKeys(content) {
     return keys;
 }
 
-async function loadStackEnvSecrets(state, env) {
-    const file = state.files[env];
-    if (env === 'build' || !file || file.error || file.secrets) {
-        renderStackEnvSecrets();
-        return;
-    }
+function renderStackEnvSecretsButton() {
+    const state = stackEnvState;
+    const btn = document.getElementById('stack-env-secrets-btn');
+    const file = state?.files[state.active];
+    btn.style.display = state?.active === 'build' ? 'none' : '';
+    // Listed against the saved file: wait until it is read.
+    btn.disabled = !file || !!file.error;
+}
+
+async function openStackEnvSecrets() {
+    const state = stackEnvState;
+    const env = state?.active;
+    const file = state?.files[env];
+    if (!file || file.error || env === 'build') return;
+    state.secretsEnv = env;
+    document.getElementById('stack-env-secrets-title').textContent =
+        `Cluster secrets of ${STACK_ENV_FILES[env].name}: ${state.repo}`;
+    document.getElementById('stack-env-secrets-help').textContent =
+        'Docker secrets created on the cluster from the variables of the saved '
+        + `${STACK_ENV_FILES[env].name}. A deploy reuses an existing secret as it is: `
+        + 'delete one so that the next deploy recreates it from the current file value.';
+    document.getElementById('stack-env-secrets-modal').classList.add('active');
+    // Read at each opening: the cluster changes with every deploy.
     file.secrets = { loading: true };
+    renderStackEnvSecrets();
     const { data, error } = await apiGetOrError(
         `/stacks/${encodeURIComponent(state.repo)}/env/secrets?env=${env}`);
-    if (stackEnvState !== state) return;
+    // Closed, or the editor reopened, while this loaded.
+    if (stackEnvState !== state || state.secretsEnv !== env) return;
     file.secrets = error ? { error } : { list: data.secrets || [] };
-    if (state.active === env) renderStackEnvSecrets();
+    renderStackEnvSecrets();
+}
+
+function closeStackEnvSecretsModal() {
+    if (stackEnvState) stackEnvState.secretsEnv = null;
+    document.getElementById('stack-env-secrets-modal').classList.remove('active');
+    document.getElementById('stack-env-secrets').replaceChildren();
 }
 
 function _stackEnvSecretRow(secret) {
@@ -374,33 +397,35 @@ function _stackEnvSecretRow(secret) {
 function renderStackEnvSecrets() {
     const panel = document.getElementById('stack-env-secrets');
     const state = stackEnvState;
-    const file = state?.files[state.active];
+    const env = state?.secretsEnv;
+    const file = env ? state.files[env] : null;
     const secrets = file?.secrets;
-    if (!secrets || secrets.loading || file.error || state.active === 'build') {
-        panel.style.display = 'none';
+    if (!secrets) {
         panel.replaceChildren();
         return;
     }
+    if (secrets.loading) {
+        panel.replaceChildren(_stackEnvNote('Loading cluster secrets…'));
+        return;
+    }
     if (secrets.error) {
-        panel.style.display = '';
         panel.replaceChildren(_stackEnvNote(`Cluster secrets unavailable: ${secrets.error}`));
         return;
     }
     const keys = _stackEnvKeys(file.saved);
     const matching = secrets.list.filter(secret => keys.has(secret.key));
     if (!matching.length) {
-        panel.style.display = 'none';
-        panel.replaceChildren();
+        panel.replaceChildren(_stackEnvNote(
+            `No variable of ${STACK_ENV_FILES[env].name} has a secret on the cluster.`));
         return;
     }
-    panel.style.display = '';
     panel.replaceChildren(...matching.map(_stackEnvSecretRow));
 }
 
 async function deleteStackEnvSecret(name) {
     const state = stackEnvState;
-    if (!state) return;
-    const env = state.active;
+    const env = state?.secretsEnv;
+    if (!env) return;
     const file = state.files[env];
     if (!file?.secrets?.list) return;
     if (!confirm(`Delete the Docker secret "${name}" from the cluster?\n\n`
@@ -411,7 +436,7 @@ async function deleteStackEnvSecret(name) {
             `/stacks/${encodeURIComponent(state.repo)}/env/secrets/${encodeURIComponent(name)}?env=${env}`);
         if (!result) return; // 403 already reported.
         file.secrets.list = file.secrets.list.filter(secret => secret.name !== name);
-        if (stackEnvState === state && state.active === env) renderStackEnvSecrets();
+        if (stackEnvState === state && state.secretsEnv === env) renderStackEnvSecrets();
         showNotification('success', result.message || `Secret ${name} removed from the cluster`);
     } catch (e) {
         showNotification('error', e.message || `Failed to delete secret ${name}`);
