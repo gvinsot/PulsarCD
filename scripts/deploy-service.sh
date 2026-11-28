@@ -712,6 +712,10 @@ fi
 # ============================================================================
 # Step 4: Run pre-deployment script if it exists
 # ============================================================================
+# Let a pre-hook generate a deployment-specific topology without changing tracked files.
+export DEPLOY_COMPOSE_INPUT
+DEPLOY_COMPOSE_INPUT="$(mktemp "$DEVOPS_PATH/.compose-input.XXXXXX")"
+trap 'rm -f "$DEPLOY_COMPOSE_INPUT"' EXIT
 run_hook "$PRE_SCRIPT_PATH" "$PRE_SCRIPT" "$DEVOPS_PATH" || {
     log_error "Pre-deployment script failed, aborting deployment"
     exit 1
@@ -723,6 +727,9 @@ run_hook "$PRE_SCRIPT_PATH" "$PRE_SCRIPT" "$DEVOPS_PATH" || {
 DEPLOY_COMPOSE="$DEVOPS_PATH/${COMPOSE_FILE%.yml}.deploy.yml"
 
 log_info "Updating image tags to version: $VERSION"
+if [ -s "$DEPLOY_COMPOSE_INPUT" ]; then
+    COMPOSE_PATH="$DEPLOY_COMPOSE_INPUT"
+fi
 update_image_tags "$COMPOSE_PATH" "$VERSION" "$DEPLOY_COMPOSE"
 
 # ----------------------------------------------------------------------------

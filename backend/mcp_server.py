@@ -1703,6 +1703,25 @@ async def container_action(host: str, container_id: str, action: str) -> str:
     return json.dumps(payload, default=str)
 
 
+@mcp_actions.tool(description=(
+    "Place a single-replica Swarm service on a target node. Pass its full service name "
+    "and the Swarm hostname. An already-running replica on that node is left untouched. "
+    "A requested move is asynchronous. Check get_service_tasks for convergence."
+))
+async def place_service_on_node(service_name: str, target_node: str) -> str:
+    from .api import collector
+    from .pipeline_runner import _get_swarm_manager_host
+    from .swarm_placement import place_service
+
+    client = collector.clients.get(_get_swarm_manager_host())
+    try:
+        result = await place_service(client, service_name, target_node)
+    except (ValueError, RuntimeError) as exc:
+        return _api_error(exc)
+    logger.info("MCP service placement", service=service_name, node=target_node, result=result)
+    return json.dumps({"service": service_name, "node": target_node, "status": result})
+
+
 @mcp_actions.tool(
     description=(
         "Roll ONE Swarm service to another image tag (`docker service update "

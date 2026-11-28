@@ -76,6 +76,7 @@ DANGEROUS_TOOL_NAMES: List[str] = [
     # matches no keyword below; the other three do, and are named here anyway so
     # an allowlist cannot re-enable them.
     "container_action",
+    "place_service_on_node",
     "update_service_image",
     "remove_service",
     "remove_stack",

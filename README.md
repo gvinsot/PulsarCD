@@ -1313,3 +1313,12 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE.md](LICENSE.md) file for details.
+
+
+The PulsarCD Actions MCP tool `place_service_on_node(service_name, target_node)`
+accepts a single-replica Swarm service name and an exact node hostname. It returns
+`already_running` when the running task is already there, `move_requested` when
+Swarm accepts a new placement, or `placement_pending` when a matching placement
+is converging. Follow the rollout with `get_service_tasks`. The next stack
+deployment reapplies the placement from its Compose file. Node-local volumes
+and bind mounts stay on their original hosts.

@@ -563,3 +563,11 @@ deploy:
 > constraints:
 >   - node.labels.gpu == none
 > ```
+
+
+### Topologie calculée au déploiement
+
+Le pré-hook peut écrire un fichier Compose complet dans le chemin temporaire
+`$DEPLOY_COMPOSE_INPUT`. PulsarCD utilise ce fichier pour appliquer les tags
+et les secrets de la version, puis déployer la stack. Un fichier vide conserve
+le Compose du dépôt. Les variables exportées incluent les surcharges QA.
