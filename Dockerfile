@@ -47,8 +47,11 @@ FROM base AS test
 
 # The build-script tests execute Bash and its text-processing tools; git and
 # Docker are stubbed, but envsubst and awk run for real.
-RUN apt-get update && apt-get install -y --no-install-recommends bash gawk gettext-base nodejs \
+RUN apt-get update && apt-get install -y --no-install-recommends bash gawk gettext-base libstdc++6 libatomic1 \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=node:26.15.0-trixie-slim /usr/local/bin/node /usr/local/bin/node
+RUN node --version
 
 # A real VictoriaLogs for the storage integration tests (tests/conftest.py
 # starts it on a temporary directory). Same version as the stack file.

@@ -69,7 +69,9 @@ class StaticCheckBuildWiringTests(unittest.TestCase):
             self.assertRegex(requirements, rf"(?m)^{tool}==[0-9].*$")
 
     def test_frontend_tests_run_in_the_test_image(self):
-        self.assertIn("gettext-base nodejs", self.test_stage)
+        self.assertIn("gettext-base", self.test_stage)
+        self.assertRegex(self.test_stage, r"COPY --from=node:[^ ]+ /usr/local/bin/node /usr/local/bin/node")
+        self.assertIn("RUN node --version", self.test_stage)
         self.assertIn('CMD ["bash", "scripts/dev.sh", "test"]', self.test_stage)
 
 

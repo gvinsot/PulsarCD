@@ -8,7 +8,7 @@ Cette documentation est indépendante du fournisseur d'IA.
 
 Prévoir Python compatible avec les images du dépôt (la version de référence est
 dans `Dockerfile`), Bash, Node.js avec `node --test`, Git, awk et `envsubst`
-(`gettext-base` sur Debian). La CI utilise les paquets Node et shell de Debian
+(`gettext-base` sur Debian). La CI utilise Node.js 26.15.0 et les outils shell de Debian
 Trixie. Aucun paquet npm ni compilation frontend n'est nécessaire.
 
 ```bash
