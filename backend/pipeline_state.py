@@ -28,6 +28,35 @@ _MAX_LOG_LINES = 500
 # Sentinel for set_pipeline's optional IDs
 _UNSET = object()
 
+# Transitions followed by a deploy, whose convergence wait can be tuned.
+CONVERGE_TIMEOUT_TRANSITIONS = frozenset({"test_to_deploy", "qa_to_deploy"})
+# Upper bound for a custom convergence timeout: one day.
+MAX_CONVERGE_TIMEOUT = 86400
+
+
+def normalize_converge_timeout(value: Any) -> Optional[int]:
+    """Return a valid convergence timeout in seconds, or None for the default.
+
+    Accepts ints and digit strings; empty, zero, negative, non-numeric or
+    boolean values mean "use the default". Values above MAX_CONVERGE_TIMEOUT
+    are clamped.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value.isdigit():
+            return None
+    elif isinstance(value, float) and not value.is_integer():
+        return None
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return None
+    if seconds <= 0:
+        return None
+    return min(seconds, MAX_CONVERGE_TIMEOUT)
+
 # Recorded on a run the backend found "running" at startup (see module doc).
 INTERRUPTED_REASON = (
     "Interrupted: the PulsarCD backend restarted while this stage was running"
@@ -510,7 +539,9 @@ class PipelineStateManager:
             config: {"mode": "auto"|"auto_with_success"|"agent"|"manual",
                      "qa_enabled": bool (test_to_deploy only),
                      "multi_arch": bool (version_to_build only),
-                     "platforms": str (version_to_build only, e.g. "linux/amd64,linux/arm64")}
+                     "platforms": str (version_to_build only, e.g. "linux/amd64,linux/arm64"),
+                     "converge_timeout": int seconds (test_to_deploy / qa_to_deploy
+                                         only, see resolve_converge_timeout)}
         """
         valid_transitions = {"version_to_build", "build_to_test", "test_to_deploy", "qa_to_deploy"}
         valid_modes = {"auto", "auto_with_success", "agent", "manual"}
@@ -532,6 +563,12 @@ class PipelineStateManager:
             platforms = config.get("platforms")
             if platforms and isinstance(platforms, str):
                 new_config["platforms"] = platforms.strip()
+        # Transitions that lead to a deploy accept a custom convergence timeout
+        # (e.g. a first deploy that downloads large model weights).
+        if transition in CONVERGE_TIMEOUT_TRANSITIONS:
+            timeout = normalize_converge_timeout(config.get("converge_timeout"))
+            if timeout is not None:
+                new_config["converge_timeout"] = timeout
         entry.transition_configs[transition] = new_config
         self._save()
 
@@ -541,6 +578,21 @@ class PipelineStateManager:
         if entry and transition in entry.transition_configs:
             return entry.transition_configs[transition]
         return {}
+
+    def resolve_converge_timeout(self, repo_name: str, qa: bool) -> Optional[int]:
+        """Convergence timeout (seconds) for a QA or production deploy of a repo.
+
+        The QA deploy follows the test_to_deploy transition. The production
+        deploy follows qa_to_deploy when QA is enabled (falling back to the
+        test_to_deploy value), test_to_deploy otherwise. ``None`` keeps the
+        default of scripts/verify-deploy.sh.
+        """
+        test_cfg = self.get_transition_config(repo_name, "test_to_deploy")
+        test_timeout = test_cfg.get("converge_timeout")
+        if qa or not test_cfg.get("qa_enabled"):
+            return test_timeout
+        qa_timeout = self.get_transition_config(repo_name, "qa_to_deploy").get("converge_timeout")
+        return qa_timeout if qa_timeout is not None else test_timeout
 
     def get_all_legacy(self) -> Dict[str, dict]:
         """Return all pipelines in legacy format for the API."""

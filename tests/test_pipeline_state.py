@@ -417,6 +417,35 @@ class TestGatesAndTransitions:
         mgr.set_transition_config("repo", "qa_to_deploy", {"mode": "auto"})
         assert mgr.get_transition_config("repo", "qa_to_deploy") == {"mode": "auto"}
 
+    def test_converge_timeout_on_deploy_transitions_only(self, mgr):
+        mgr.set_transition_config("repo", "test_to_deploy", {"mode": "auto", "converge_timeout": "1800"})
+        mgr.set_transition_config("repo", "qa_to_deploy", {"mode": "manual", "converge_timeout": 999999})
+        mgr.set_transition_config("repo", "build_to_test", {"mode": "auto", "converge_timeout": 600})
+        assert mgr.get_transition_config("repo", "test_to_deploy") == {
+            "mode": "auto", "qa_enabled": False, "converge_timeout": 1800,
+        }
+        assert mgr.get_transition_config("repo", "qa_to_deploy")["converge_timeout"] == 86400
+        assert mgr.get_transition_config("repo", "build_to_test") == {"mode": "auto"}
+
+    @pytest.mark.parametrize("value", [None, "", 0, -5, "abc", "1.5", True, [], "-3"])
+    def test_invalid_converge_timeout_means_default(self, mgr, value):
+        mgr.set_transition_config("repo", "test_to_deploy", {"mode": "auto", "converge_timeout": value})
+        assert "converge_timeout" not in mgr.get_transition_config("repo", "test_to_deploy")
+
+    def test_resolve_converge_timeout(self, mgr):
+        assert mgr.resolve_converge_timeout("repo", qa=False) is None
+        mgr.set_transition_config("repo", "test_to_deploy", {"mode": "auto", "converge_timeout": 900})
+        # No QA: test_to_deploy drives the production deploy.
+        assert mgr.resolve_converge_timeout("repo", qa=False) == 900
+        mgr.set_transition_config("repo", "test_to_deploy",
+                                  {"mode": "auto", "qa_enabled": True, "converge_timeout": 900})
+        assert mgr.resolve_converge_timeout("repo", qa=True) == 900
+        # QA enabled, qa_to_deploy unset: production falls back to test_to_deploy.
+        assert mgr.resolve_converge_timeout("repo", qa=False) == 900
+        mgr.set_transition_config("repo", "qa_to_deploy", {"mode": "auto", "converge_timeout": 3600})
+        assert mgr.resolve_converge_timeout("repo", qa=False) == 3600
+        assert mgr.resolve_converge_timeout("repo", qa=True) == 900
+
     def test_reset_drops_transition_configs(self, mgr):
         mgr.set_transition_config("repo", "test_to_deploy", {"mode": "manual"})
         mgr.reset("repo")

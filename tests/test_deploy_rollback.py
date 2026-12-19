@@ -200,6 +200,38 @@ def test_stage_wrapper_uses_last_deployed_version_and_records_rollback(state, tm
     assert reloaded.get("app").last_rollback["to_version"] == "1.9.0"
 
 
+class TimeoutRecordingDeployer(FakeDeployer):
+    async def deploy(self, repo_name, ssh_url, version="1.0", tag=None, qa=False,
+                     output_callback=None, cancel_event=None, converge_timeout=None):
+        result = await super().deploy(repo_name, ssh_url, version, tag=tag, qa=qa,
+                                      output_callback=output_callback, cancel_event=cancel_event)
+        self.calls[-1]["converge_timeout"] = converge_timeout
+        return result
+
+
+def test_stage_wrapper_passes_transition_converge_timeout_to_deploy_and_rollback(state):
+    state.set_pipeline("app", "done", "success", "1.9.0")
+    state.set_transition_config("app", "test_to_deploy",
+                                {"mode": "auto", "qa_enabled": True, "converge_timeout": 1200})
+    state.set_transition_config("app", "qa_to_deploy", {"mode": "auto", "converge_timeout": 3600})
+    deployer = TimeoutRecordingDeployer(verify_failed(), ok(), ok())
+
+    run(deploy_stage_with_rollback(deployer, state, "app", "git@x:o/app.git", version="2.0.0"))
+    assert [c["converge_timeout"] for c in deployer.calls] == [3600, 3600]
+
+    run(deploy_stage_with_rollback(deployer, state, "app", "git@x:o/app.git",
+                                   version="2.0.0", qa=True))
+    assert deployer.calls[-1]["converge_timeout"] == 1200
+
+
+def test_stage_wrapper_without_timeout_keeps_the_deployer_signature(state):
+    # FakeDeployer.deploy has no converge_timeout parameter: nothing is passed.
+    deployer = FakeDeployer(ok())
+    result = run(deploy_stage_with_rollback(deployer, state, "app", "git@x:o/app.git",
+                                            version="2.0.0"))
+    assert result["success"] is True
+
+
 def test_stage_wrapper_reads_flag_from_deployer_config(state):
     state.set_pipeline("app", "done", "success", "1.9.0")
     deployer = FakeDeployer(verify_failed(), auto_rollback=False)

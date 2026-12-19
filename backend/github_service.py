@@ -1559,7 +1559,8 @@ class StackDeployer:
     async def deploy(self, repo_name: str, ssh_url: str, version: str = "1.0",
                     tag: str = None, qa: bool = False,
                     output_callback=None, cancel_event=None,
-                    preview_branch: Optional[str] = None) -> Dict[str, Any]:
+                    preview_branch: Optional[str] = None,
+                    converge_timeout: Optional[int] = None) -> Dict[str, Any]:
         """Deploy a stack from a repository.
 
         Args:
@@ -1575,6 +1576,9 @@ class StackDeployer:
                 preview image tag and the compose file is read from the branch.
             output_callback: Optional callable(str) for streaming output
             cancel_event: Optional asyncio.Event for cancellation
+            converge_timeout: Seconds to wait for the stack to converge
+                (PULSARCD_CONVERGE_TIMEOUT, see scripts/deploy-service.sh); None
+                keeps the script default.
 
         Returns:
             Dict with success status, output, and timing info
@@ -1638,7 +1642,10 @@ class StackDeployer:
             qa_flag = "--qa " if qa else ""
             if preview_branch:
                 qa_flag = f"--preview {shlex.quote(preview_branch)} "
-            deploy_cmd = f"cd {_shell_quote_path(scripts_path)} && {registry_env_prefix(self.config.registry_url)}bash deploy-service.sh {qa_flag}{_shell_quote_path(repo_path)} {shlex.quote(deploy_version)}"
+            converge_env = ""
+            if converge_timeout is not None:
+                converge_env = f"PULSARCD_CONVERGE_TIMEOUT={int(converge_timeout)} "
+            deploy_cmd = f"cd {_shell_quote_path(scripts_path)} && {registry_env_prefix(self.config.registry_url)}{converge_env}bash deploy-service.sh {qa_flag}{_shell_quote_path(repo_path)} {shlex.quote(deploy_version)}"
             if checkout_ref:
                 deploy_cmd += " " + shlex.quote(checkout_ref)
 

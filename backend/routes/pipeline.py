@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from .. import run_history
 from .. import api
+from ..pipeline_state import CONVERGE_TIMEOUT_TRANSITIONS, normalize_converge_timeout
 
 logger = structlog.get_logger()
 
@@ -136,6 +137,10 @@ async def set_transition_config(repo_name: str, transition: str, request: Reques
     For test_to_deploy, accepts an optional ``qa_enabled`` boolean: when true,
     the pipeline runs an isolated QA deploy (stack prefixed ``qa-``, domains
     prefixed ``qa.``) before the production deploy.
+
+    test_to_deploy and qa_to_deploy accept an optional ``converge_timeout``
+    (seconds, capped at one day): how long the following deploy waits for the
+    stack to converge. Omit it to use the default (180 s).
     """
     valid = {"version_to_build", "build_to_test", "test_to_deploy", "qa_to_deploy"}
     if transition not in valid:
@@ -148,9 +153,16 @@ async def set_transition_config(repo_name: str, transition: str, request: Reques
     cfg: Dict[str, Any] = {"mode": mode}
     if transition == "test_to_deploy":
         cfg["qa_enabled"] = bool(body.get("qa_enabled", False))
+    if transition in CONVERGE_TIMEOUT_TRANSITIONS and body.get("converge_timeout") not in (None, ""):
+        timeout = normalize_converge_timeout(body.get("converge_timeout"))
+        if timeout is None:
+            return JSONResponse({"error": "converge_timeout must be a positive number of seconds"},
+                                status_code=400)
+        cfg["converge_timeout"] = timeout
     api.pipeline_state.set_transition_config(repo_name, transition, cfg)
     logger.info("Transition config updated", repo=repo_name, transition=transition,
-                mode=mode, qa_enabled=cfg.get("qa_enabled"))
+                mode=mode, qa_enabled=cfg.get("qa_enabled"),
+                converge_timeout=cfg.get("converge_timeout"))
     return {"saved": True, "repo": repo_name, "transition": transition, **cfg}
 
 

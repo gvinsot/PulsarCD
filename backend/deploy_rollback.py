@@ -93,8 +93,12 @@ async def deploy_with_rollback(
     enabled: bool = True,
     output_callback: Optional[Callable[[str], None]] = None,
     cancel_event=None,
+    converge_timeout: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run ``deployer.deploy`` and roll back if post-deploy verification fails.
+
+    ``converge_timeout`` (seconds) overrides how long the deploy -- and the
+    rollback deploy -- wait for the stack to converge; None keeps the default.
 
     The returned dict is the original deploy's result: ``success`` stays False
     after a rollback (the requested version did not deploy). When verification
@@ -104,9 +108,12 @@ async def deploy_with_rollback(
     agent failure notification sees first) and ends with the rollback
     deploy's output.
     """
+    extra: Dict[str, Any] = {}
+    if converge_timeout is not None:
+        extra["converge_timeout"] = converge_timeout
     result = await deployer.deploy(
         repo_name, ssh_url, version, tag=tag, qa=qa,
-        output_callback=output_callback, cancel_event=cancel_event,
+        output_callback=output_callback, cancel_event=cancel_event, **extra,
     )
     if result.get("success") or not is_verification_failure(result.get("output")):
         return result
@@ -146,7 +153,7 @@ async def deploy_with_rollback(
     try:
         rollback_result = await deployer.deploy(
             repo_name, ssh_url, target, tag=None, qa=qa,
-            output_callback=output_callback, cancel_event=cancel_event,
+            output_callback=output_callback, cancel_event=cancel_event, **extra,
         )
     except Exception as e:  # the deployer normally reports errors in its result
         rollback_result = {"success": False, "output": f"{type(e).__name__}: {e}"}
@@ -184,6 +191,8 @@ async def deploy_stage_with_rollback(
     stage, i.e. the last version that stage deployed successfully. Callers keep
     updating the stage status themselves from ``result["success"]``.
     ``enabled`` defaults to the deployer's GitHubConfig.auto_rollback.
+    The convergence timeout comes from the repo's transition config (see
+    PipelineStateManager.resolve_converge_timeout).
     """
     if enabled is None:
         enabled = bool(getattr(getattr(deployer, "config", None), "auto_rollback", True))
@@ -192,12 +201,19 @@ async def deploy_stage_with_rollback(
     entry = pipeline_state.get(repo_name) if pipeline_state is not None else None
     if entry is not None and stage in entry.stages:
         previous_version = entry.stages[stage].current_version
+    converge_timeout = None
+    resolve = getattr(pipeline_state, "resolve_converge_timeout", None)
+    if resolve is not None:
+        resolved = resolve(repo_name, qa)
+        if isinstance(resolved, int) and not isinstance(resolved, bool):
+            converge_timeout = resolved
 
     result = await deploy_with_rollback(
         deployer, repo_name, ssh_url,
         version=version, tag=tag, qa=qa,
         previous_version=previous_version, enabled=enabled,
         output_callback=output_callback, cancel_event=cancel_event,
+        converge_timeout=converge_timeout,
     )
     rollback = result.get("rollback")
     if rollback and pipeline_state is not None:

@@ -153,6 +153,16 @@ async function openTransitionConfig(repoName, transition) {
                                 </span>
                             </label>
                         </div>
+                        <div id="transition-converge-section" class="transition-qa-section start-hidden">
+                            <label class="transition-qa-title transition-converge-label" for="transition-converge-timeout">Deploy convergence timeout (seconds)</label>
+                            <input type="number" id="transition-converge-timeout" class="transition-converge-input" min="1" max="86400" step="1" placeholder="180 (default)">
+                            <div class="transition-qa-help" id="transition-converge-help">
+                                How long the deploy following this transition waits for every
+                                service to run the new version before it is considered failed
+                                (and rolled back). Raise it for slow first deploys, e.g. when
+                                containers download large model weights. Leave empty for the default.
+                            </div>
+                        </div>
                         <div id="transition-ai-logs-section" class="transition-ai-logs-section start-hidden">
                             <div class="section-caption">Last AI Decision</div>
                             <div id="transition-ai-decision-info" class="decision-info decision-info-compact">
@@ -215,6 +225,17 @@ async function openTransitionConfig(repoName, transition) {
             qaCheckbox.checked = false;
         }
 
+        // Convergence timeout applies to the deploy that follows the transition
+        const convergeSection = document.getElementById('transition-converge-section');
+        const convergeInput = document.getElementById('transition-converge-timeout');
+        if (transition === 'test_to_deploy' || transition === 'qa_to_deploy') {
+            convergeSection.style.display = '';
+            convergeInput.value = config.converge_timeout ? String(config.converge_timeout) : '';
+        } else {
+            convergeSection.style.display = 'none';
+            convergeInput.value = '';
+        }
+
         // Show AI decision logs if available
         const aiSection = document.getElementById('transition-ai-logs-section');
         if (lastDecision) {
@@ -254,6 +275,17 @@ async function saveTransitionConfig() {
         if (transition === 'test_to_deploy') {
             const qaCb = document.getElementById('transition-qa-enabled');
             body.qa_enabled = !!(qaCb && qaCb.checked);
+        }
+        if (transition === 'test_to_deploy' || transition === 'qa_to_deploy') {
+            const raw = (document.getElementById('transition-converge-timeout').value || '').trim();
+            if (raw) {
+                const seconds = Number(raw);
+                if (!Number.isInteger(seconds) || seconds < 1 || seconds > 86400) {
+                    alert('Convergence timeout must be a whole number of seconds between 1 and 86400.');
+                    return;
+                }
+                body.converge_timeout = seconds;
+            }
         }
         await pipelineRequest(`/stacks/pipeline/${encodeURIComponent(repoName)}/transition/${encodeURIComponent(transition)}`, 'PUT', body);
         modal.classList.remove('active');

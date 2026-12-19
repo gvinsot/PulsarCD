@@ -60,6 +60,8 @@
 #   DEPLOY_VERIFY=false            skip convergence and health checks
 #   DEPLOY_CONVERGE_TIMEOUT=180    seconds to wait for all replicas (see
 #                                  verify-deploy.sh for the other knobs)
+#   PULSARCD_CONVERGE_TIMEOUT=...  set by PulsarCD from the pipeline transition
+#                                  config; overrides DEPLOY_CONVERGE_TIMEOUT
 #   DEPLOY_HEALTHCHECK_PATH=/health  probe https://$TRAEFIK_HOST/health
 #   DEPLOY_HEALTHCHECK_URL=...     or probe this exact URL
 #   A failed verification exits with code 3 and prints a line starting with
@@ -952,6 +954,13 @@ if [ "${DEPLOY_VERIFY:-true}" = "false" ]; then
 elif [ ! -f "$VERIFY_SCRIPT" ]; then
     log_warning "verify-deploy.sh not found at $VERIFY_SCRIPT — skipping the convergence check"
 else
+    # PulsarCD passes the per-transition convergence timeout (pipeline
+    # transition config) as PULSARCD_CONVERGE_TIMEOUT; it wins over a
+    # DEPLOY_CONVERGE_TIMEOUT set in the stack's .env.
+    if [[ "${PULSARCD_CONVERGE_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]]; then
+        export DEPLOY_CONVERGE_TIMEOUT="$PULSARCD_CONVERGE_TIMEOUT"
+        log_info "Convergence timeout set by the pipeline: ${DEPLOY_CONVERGE_TIMEOUT}s"
+    fi
     VERIFY_RC=0
     bash "$VERIFY_SCRIPT" converge "$STACK_NAME" "$BASELINE_TASKS_FILE" "$DEPLOY_START_EPOCH" || VERIFY_RC=$?
     if [ "$VERIFY_RC" -ne 0 ]; then

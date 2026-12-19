@@ -322,6 +322,21 @@ strong.md-h2 {
     line-height: 1.5;
 }
 
+.transition-converge-label {
+    display: block;
+}
+
+.transition-converge-input {
+    width: 160px;
+    margin: 4px 0 8px;
+    padding: 6px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 13px;
+}
+
 .transition-ai-logs-section {
     margin-top: 20px;
 }

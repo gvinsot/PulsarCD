@@ -16,6 +16,7 @@ import structlog
 from mcp.server.fastmcp import FastMCP
 
 from . import run_history
+from .pipeline_state import CONVERGE_TIMEOUT_TRANSITIONS
 
 logger = structlog.get_logger()
 
@@ -1328,7 +1329,13 @@ async def trigger_pipeline(
         "mode: auto | auto_with_success | agent | manual\n"
         "qa_enabled (test_to_deploy only): run an isolated QA deploy before "
         "production. Omit it to keep the current value — passing false disables "
-        "QA. Read the current setting with get_transition_config first."
+        "QA. Read the current setting with get_transition_config first.\n"
+        "converge_timeout (test_to_deploy / qa_to_deploy only): seconds the "
+        "following deploy waits for the stack to converge (default 180, max "
+        "86400) — raise it for slow first deploys such as model downloads. "
+        "test_to_deploy's value applies to the QA deploy (or production when "
+        "QA is disabled), qa_to_deploy's to production after QA. Omit it to "
+        "keep the current value, pass 0 to restore the default."
     )
 )
 async def set_transition_config(
@@ -1336,6 +1343,7 @@ async def set_transition_config(
     transition: str,
     mode: str,
     qa_enabled: Optional[bool] = None,
+    converge_timeout: Optional[int] = None,
 ) -> str:
     """Configure a pipeline gate."""
     from .api import pipeline_state
@@ -1359,10 +1367,18 @@ async def set_transition_config(
             current = pipeline_state.get_transition_config(repo_name, transition)
             qa_enabled = bool(current.get("qa_enabled", False))
         config["qa_enabled"] = bool(qa_enabled)
+    if transition in CONVERGE_TIMEOUT_TRANSITIONS:
+        if converge_timeout is None:
+            # Same as qa_enabled: keep the current value when omitted.
+            current = pipeline_state.get_transition_config(repo_name, transition)
+            converge_timeout = current.get("converge_timeout")
+        if converge_timeout:
+            config["converge_timeout"] = converge_timeout
 
     pipeline_state.set_transition_config(repo_name, transition, config)
     logger.info("MCP transition config updated", repo=repo_name,
-                transition=transition, mode=mode, qa_enabled=config.get("qa_enabled"))
+                transition=transition, mode=mode, qa_enabled=config.get("qa_enabled"),
+                converge_timeout=config.get("converge_timeout"))
     return json.dumps({
         "saved": True,
         "repo": repo_name,

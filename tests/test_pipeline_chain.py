@@ -626,6 +626,23 @@ class TestTransitionEndpoints:
         assert got["last_decision"]["reason"] == "second"
         assert got["config"] == {}
 
+    def test_converge_timeout_round_trip(self, client, auth_headers, env):
+        resp = client.put(self._url("qa_to_deploy"), json={"mode": "auto", "converge_timeout": 2400},
+                          headers=auth_headers)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["converge_timeout"] == 2400
+        assert env.state.get_transition_config("app", "qa_to_deploy") == {
+            "mode": "auto", "converge_timeout": 2400}
+        # Saving without the field restores the default.
+        client.put(self._url("qa_to_deploy"), json={"mode": "auto"}, headers=auth_headers)
+        assert env.state.get_transition_config("app", "qa_to_deploy") == {"mode": "auto"}
+
+    @pytest.mark.parametrize("value", [0, -1, "abc", 1.5])
+    def test_rejects_invalid_converge_timeout(self, client, auth_headers, env, value):
+        resp = client.put(self._url("test_to_deploy"), json={"mode": "auto", "converge_timeout": value},
+                          headers=auth_headers)
+        assert resp.status_code == 400
+
     def test_qa_to_deploy_is_configurable(self, client, auth_headers, env):
         resp = client.put(self._url("qa_to_deploy"), json={"mode": "auto"}, headers=auth_headers)
         assert resp.status_code == 200

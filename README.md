@@ -553,6 +553,15 @@ Per-project settings, read from the project's `devops/.env`:
 | `DEPLOY_HEALTHCHECK_URL` | Full URL to probe instead | - |
 | `DEPLOY_HEALTHCHECK_TIMEOUT` | Seconds to wait for a 2xx/3xx answer | `60` |
 
+The convergence timeout can also be set per deployment from the UI: click the
+**Test → Deploy / Test → QA** or **QA → Deploy** arrow of a stack's pipeline
+and fill *Deploy convergence timeout* (seconds, max 86400). It overrides
+`DEPLOY_CONVERGE_TIMEOUT` for the deploy that follows that transition. The
+Test → QA value applies to the QA deploy (or to production when QA is
+disabled), the QA → Deploy value to production (falling back to the Test → QA
+value when unset). Useful when a first deploy is slow, e.g. a model server
+downloading its weights.
+
 Swarm can also roll a single service back by itself: with
 `deploy.update_config.failure_action: rollback` (and a container
 `healthcheck`), a failing update is reverted to the previous spec by Docker.

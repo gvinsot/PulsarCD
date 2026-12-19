@@ -857,6 +857,12 @@ class TestDeployCommand:
         assert "bash deploy-service.sh --qa /srv/repos/my-repo 1.0.0 v1.0.0" in rec.commands[0]
         assert result["action"] == "qa-deploy" and result["qa"] is True
 
+    async def test_converge_timeout_is_passed_to_the_script(self, no_snapshot):
+        deployer, rec = _deployer()
+        await deployer.deploy("my-repo", SSH, tag="v1.0.0", converge_timeout=1800)
+        assert ("PULSARCD_CONVERGE_TIMEOUT=1800 bash deploy-service.sh /srv/repos/my-repo 1.0.0 v1.0.0"
+                in rec.commands[0])
+
     async def test_rejects_hostile_input_before_snapshot(self, monkeypatch):
         from backend import recovery
         snapshot = AsyncMock()
