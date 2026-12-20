@@ -11,12 +11,16 @@ Usage: bash scripts/dev.sh <command> [arguments]
   test        Run Python and JavaScript tests
   python      Run pytest; remaining arguments select tests/options
   frontend    Run node --test; remaining arguments select tests/options
+  agent       Run gofmt, go vet and go test for the Go host agent (agent/);
+              remaining arguments are passed to go test (default ./...)
   static      Run ruff, mypy and the advisory dependency audit
   help        Show this message
 
 Uses .venv automatically when present. PULSARCD_PYTHON overrides the interpreter.
 PULSARCD_SKIP_AUDIT=1 disables the advisory network audit for offline checks.
 Storage tests need a VictoriaLogs binary or VL_TEST_URL (disposable instance).
+check and test run the agent suite when Go is installed and report it as skipped
+otherwise (Dockerfile.agent always runs it during the agent image build).
 EOF
 }
 
@@ -47,6 +51,42 @@ frontend_tests() {
     else
         node --test "$@"
     fi
+}
+
+agent_tests() {
+    if ! command -v go >/dev/null 2>&1; then
+        echo 'Go is required for the agent tests; install the version of agent/go.mod.' >&2
+        return 1
+    fi
+    (
+        cd agent || exit 1
+        local unformatted
+        unformatted="$(gofmt -l .)"
+        if [[ -n "$unformatted" ]]; then
+            echo "gofmt needed:" >&2
+            echo "$unformatted" >&2
+            exit 1
+        fi
+        go vet ./... || exit 1
+        if [[ $# -eq 0 ]]; then
+            go test ./...
+        else
+            go test "$@"
+        fi
+    )
+}
+
+# The Go agent suite runs inside check/test only when Go is present: the test
+# image has no Go toolchain, the agent image build runs the suite instead.
+optional_agent_tests() {
+    if [[ ! -f agent/go.mod ]]; then
+        return 0
+    fi
+    if ! command -v go >/dev/null 2>&1; then
+        echo "--> agent: SKIPPED (Go not installed; Dockerfile.agent runs these tests)" >&2
+        return 0
+    fi
+    run_check agent agent_tests
 }
 
 shell_checks() {
@@ -92,6 +132,7 @@ case "$COMMAND" in
                 fi
                 run_check python python_tests
                 run_check frontend frontend_tests
+                optional_agent_tests
                 if [[ ${#FAILED[@]} -gt 0 ]]; then
                     echo "Checks failed: ${FAILED[*]}" >&2
                     exit 1
@@ -102,5 +143,6 @@ case "$COMMAND" in
         ;;
     python) python_tests "$@" ;;
     frontend) frontend_tests "$@" ;;
+    agent) agent_tests "$@" ;;
     *) usage >&2; exit 2 ;;
 esac

@@ -1,14 +1,17 @@
-"""Tests for shared.access_log and the agent's access-record writes."""
+"""Tests for shared.access_log (the backend's access records).
+
+The Go host agent mirrors these rules; its own tests are in
+agent/internal/accesslog and agent/internal/victorialogs.
+"""
 
 import json
-from unittest.mock import AsyncMock
 
 import pytest
 
 from shared.access_log import (
     EVENT_REQUEST, EVENT_WAF_BLOCK, build_access_doc, is_internal_ip, normalize_ip,
 )
-from shared.victorialogs import KIND_ACCESS, KIND_LOG, access_row
+from shared.victorialogs import KIND_ACCESS, access_row
 from shared.log_utils import parse_log_message
 
 
@@ -146,36 +149,3 @@ def test_access_record_keeps_every_field():
         expected = {k: v for k, v in doc.items() if k != "timestamp" and v not in (None, "")}
         expected["internal"] = "true" if doc["internal"] else "false"
         assert {k: row[k] for k in expected} == expected
-
-
-class TestAgentWriter:
-    def _writer(self):
-        from agent.config import VictoriaLogsConfig
-        from agent.victorialogs_writer import VictoriaLogsWriter
-
-        writer = VictoriaLogsWriter(VictoriaLogsConfig(), host_name="server-a")
-        writer.client.insert = AsyncMock(side_effect=lambda rows, kind: len(rows))
-        return writer
-
-    async def test_access_records_follow_the_log_lines(self):
-        writer = self._writer()
-        indexed = await writer.index_logs([
-            _entry(TRAEFIK_LINE),
-            _entry("plain application log line"),
-            _entry(CORAZA_LINE),
-        ])
-        await writer.close()
-
-        assert indexed == 3  # log lines only
-        calls = writer.client.insert.await_args_list
-        assert [c.args[1] for c in calls] == [KIND_LOG, KIND_ACCESS]
-        assert {row["kind"] for row in calls[0].args[0]} == {KIND_LOG}
-        assert [row["event"] for row in calls[1].args[0]] == [EVENT_REQUEST, EVENT_WAF_BLOCK]
-        # parsed_fields is stored whole, as a JSON string
-        assert json.loads(calls[0].args[0][0]["parsed_fields"])["ClientHost"] == "80.94.95.211"
-
-    async def test_no_access_write_without_traefik_lines(self):
-        writer = self._writer()
-        await writer.index_logs([_entry("plain application log line")])
-        await writer.close()
-        assert writer.client.insert.await_count == 1

@@ -1,4 +1,7 @@
-"""VictoriaLogs client and LogsQL helpers shared by the backend and the agents.
+"""VictoriaLogs client and LogsQL helpers of the backend.
+
+The Go host agents write the same record format (agent/internal/victorialogs):
+kinds, stream fields and field names must stay in step with this module.
 
 Everything PulsarCD stores -- container logs, container and host metrics,
 Traefik access records, pipeline runs and their logs -- lives in one

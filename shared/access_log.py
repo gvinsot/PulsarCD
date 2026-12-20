@@ -7,7 +7,8 @@ requests" or "which endpoint is being hammered". Each such line is therefore
 also turned into a flat ``kind=access`` record, where the client IP, host and
 path are fields that can be aggregated.
 
-Shared by the agents and the backend, which both write these records.
+The backend writes these records for the logs it collects itself; the Go host
+agents mirror this module in agent/internal/accesslog. Keep both in step.
 """
 
 import ipaddress

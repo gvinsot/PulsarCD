@@ -1,7 +1,8 @@
 """Shared log parsing utilities for PulsarCD.
 
-Common parsing functions used by both the backend and agent to ensure
-consistent behavior and avoid code duplication.
+Parsing functions of the backend's own log collection. The Go host agent
+mirrors them in agent/internal/logparse: a rule changed here must change
+there too, so both classify a line the same way.
 """
 
 import json

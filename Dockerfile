@@ -68,9 +68,8 @@ RUN python scripts/check_brotli.py
 # configuration than a developer machine.
 COPY pytest.ini ./
 
-# Copy test files. The agent's code is tested here too (its requirements are
-# a subset of requirements.txt); it stays out of the production image.
-COPY agent/ ./agent/
+# Copy test files. The Go host agent is tested by its own image build
+# (Dockerfile.agent runs go vet and go test).
 COPY tests/ ./tests/
 # The build, deploy, verify and test scripts and their Python helpers are all
 # exercised by the tests (with stubbed docker/git commands).

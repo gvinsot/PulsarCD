@@ -38,7 +38,8 @@ class StaticCheckConfigTests(unittest.TestCase):
     def test_mypy_is_permissive_but_checks_attributes_and_calls(self):
         mypy = self.config["mypy"]
         self.assertTrue(mypy["ignore_missing_imports"])
-        self.assertEqual(set(mypy["files"]), {"backend", "agent", "shared"})
+        # The host agent is Go: go vet and go test gate it (Dockerfile.agent).
+        self.assertEqual(set(mypy["files"]), {"backend", "shared"})
         disabled = set(mypy["disable_error_code"])
         # These codes found an AttributeError in tag cleanup and an unbound
         # variable read; disabling them would hollow out the gate.

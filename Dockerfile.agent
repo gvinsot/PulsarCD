@@ -1,27 +1,46 @@
-# PulsarCD Agent Dockerfile
-# CVE-2026-115557: keep the agent on the same patched Python as the backend.
-FROM python:3.11.18-slim-trixie
+# PulsarCD Agent Dockerfile (Go)
+#
+# The build stage runs on the build machine's platform and cross-compiles a
+# static binary for the target platform, so the multi-arch build
+# (linux/amd64, linux/arm64) needs no emulation. The agent's tests run in that
+# stage: a failing test fails the image build.
 
-WORKDIR /app
+# A real VictoriaLogs for the storage integration tests, same version as the
+# stack file. Native to the build machine, like the test run.
+FROM --platform=$BUILDPLATFORM victoriametrics/victoria-logs:v1.53.0 AS vlogs
 
-# Install system dependencies
-# CVE-2026-111497: require Debian's Brotli security backport (also used by curl).
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    procps \
-    curl \
-    libbrotli1 \
-    gnupg \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libbrotli1)" ge '1.1.0-2+deb13u1' \
-    && rm -rf /var/lib/apt/lists/*
+FROM --platform=$BUILDPLATFORM golang:1.27.5-trixie AS build
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION=dev
+ENV GOTOOLCHAIN=local CGO_ENABLED=0
+WORKDIR /src
+COPY --from=vlogs /victoria-logs-prod /usr/local/bin/victoria-logs
+# Standard library only: no module download step.
+COPY agent/go.mod ./
+COPY agent/cmd/ ./cmd/
+COPY agent/internal/ ./internal/
+RUN test -z "$(gofmt -l .)" || (gofmt -l . && echo "gofmt needed" && exit 1)
+RUN go vet ./... && go test ./...
+RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+        -ldflags "-s -w -X main.version=${VERSION}" \
+        -o /out/pulsarcd-agent ./cmd/pulsarcd-agent
 
-# Install AMD ROCm SMI for GPU monitoring (amd64 only — not available on ARM)
+FROM debian:trixie-20261218-slim
+
+# AMD ROCm SMI for GPU monitoring (amd64 only — not available on ARM).
+# rocm-smi is a Python script, hence python3. curl and gnupg only fetch the
+# repository key and are removed afterwards.
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
-        curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor -o /usr/share/keyrings/rocm-archive-keyring.gpg \
-        && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/rocm-archive-keyring.gpg] https://repo.radeon.com/rocm/apt/latest jammy main" > /etc/apt/sources.list.d/rocm.list \
-        && apt-get update \
-        && apt-get install -y --no-install-recommends rocm-smi-lib \
-        && rm -rf /var/lib/apt/lists/* \
-        || (echo "ROCm install skipped (repo unavailable)" && rm -rf /var/lib/apt/lists/*); \
+        apt-get update \
+        && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
+        && (curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor -o /usr/share/keyrings/rocm-archive-keyring.gpg \
+            && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/rocm-archive-keyring.gpg] https://repo.radeon.com/rocm/apt/latest jammy main" > /etc/apt/sources.list.d/rocm.list \
+            && apt-get update \
+            && apt-get install -y --no-install-recommends rocm-smi-lib python3 \
+            || echo "ROCm install skipped (repo unavailable)") \
+        && apt-get purge -y --auto-remove curl gnupg \
+        && rm -rf /var/lib/apt/lists/*; \
     else \
         echo "ROCm install skipped (ARM architecture — not supported)"; \
     fi
@@ -33,17 +52,7 @@ ENV LD_LIBRARY_PATH="/opt/rocm/lib:/opt/rocm/lib64${LD_LIBRARY_PATH:+:$LD_LIBRAR
 # NVIDIA GPU: nvidia-smi is injected at runtime by the NVIDIA Container Toolkit.
 # No install needed here — just ensure NVIDIA_VISIBLE_DEVICES is set in docker-compose.
 
-# Install Python dependencies
-COPY security-constraints.txt ./
-ENV PIP_CONSTRAINT=/app/security-constraints.txt
-COPY agent/requirements.txt ./agent/requirements.txt
-COPY scripts/check_brotli.py ./scripts/check_brotli.py
-RUN pip install --no-cache-dir -r agent/requirements.txt
-RUN pip check && python scripts/check_brotli.py
-
-# Copy shared utilities and agent code
-COPY shared/ ./shared/
-COPY agent/ ./agent/
+COPY --from=build /out/pulsarcd-agent /usr/local/bin/pulsarcd-agent
 
 # Environment variables (override at runtime)
 ENV AGENT_AGENT_ID=agent-default
@@ -52,5 +61,4 @@ ENV AGENT_VICTORIALOGS__URL=http://localhost:9428
 ENV AGENT_DOCKER_URL=unix:///var/run/docker.sock
 ENV AGENT_LOG_LEVEL=INFO
 
-# Run the agent
-CMD ["python", "-m", "agent.main"]
+ENTRYPOINT ["/usr/local/bin/pulsarcd-agent"]

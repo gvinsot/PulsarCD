@@ -142,3 +142,55 @@ def test_help_has_no_side_effects(workspace):
     assert result.returncode == 0
     assert "Usage:" in result.stdout
     assert not calls
+
+
+def _go_stubs(root):
+    """Stub go and gofmt, and give the workspace a Go agent module."""
+    (root / "agent").mkdir()
+    (root / "agent" / "go.mod").write_text("module example/agent\n")
+    bin_dir = root / "bin"
+    go = bin_dir / "go"
+    go.write_text('#!/bin/bash\nprintf "go" >> "$CALL_LOG"\n'
+                  'printf " <%s>" "$@" >> "$CALL_LOG"\nprintf "\\n" >> "$CALL_LOG"\n'
+                  'exit "${GO_EXIT:-0}"\n')
+    gofmt = bin_dir / "gofmt"
+    gofmt.write_text('#!/bin/bash\nprintf "%s" "${GOFMT_OUTPUT:-}"\n')
+    for stub in (go, gofmt):
+        stub.chmod(0o755)
+
+
+def test_check_runs_the_go_agent_suite(workspace):
+    root, run = workspace
+    _go_stubs(root)
+    result, calls = run("check")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls[-2:] == ["go <vet> <./...>", "go <test> <./...>"]
+
+
+def test_agent_command_passes_arguments_and_fails_on_gofmt(workspace):
+    root, run = workspace
+    _go_stubs(root)
+    result, calls = run("agent", "-run", "TestX", "./internal/docker/")
+    assert result.returncode == 0
+    assert calls == ["go <vet> <./...>", "go <test> <-run> <TestX> <./internal/docker/>"]
+
+    result, _ = run("agent", GOFMT_OUTPUT="internal/x.go")
+    assert result.returncode == 1
+    assert "gofmt needed" in result.stderr
+
+    result, _ = run("check", GO_EXIT="1")
+    assert result.returncode == 1
+    assert "Checks failed: agent" in result.stderr
+
+
+def test_missing_go_skips_the_agent_suite_visibly(workspace):
+    root, run = workspace
+    (root / "agent").mkdir()
+    (root / "agent" / "go.mod").write_text("module example/agent\n")
+    bin_dir = root / "bin"
+    for name in ("bash", "dirname"):
+        (bin_dir / name).symlink_to(shutil.which(name))
+    result, calls = run("test", PATH=str(bin_dir))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "agent: SKIPPED" in result.stderr
+    assert not any(call.startswith("go") for call in calls)

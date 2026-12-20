@@ -849,7 +849,7 @@ def recording_queue(monkeypatch):
 
 
 class TestAgentResult:
-    """POST /api/agent/result accepts what agent/action_poller.py sends."""
+    """POST /api/agent/result accepts what the agent (agent/internal/actions) sends."""
 
     def test_json_body_from_agent_completes_action(self, client, recording_queue):
         # The exact payload ActionPoller.send_result posts.

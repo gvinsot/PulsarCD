@@ -39,7 +39,7 @@ async def get_agent_actions(agent_id: str = Query(..., description="Agent identi
 
 
 class AgentResult(BaseModel):
-    """Result of an action, as agent/action_poller.py send_result posts it."""
+    """Result of an action, as the agent posts it (agent/internal/actions)."""
     agent_id: str
     action_id: str
     success: bool

@@ -1,11 +1,12 @@
 # Static-check configuration only. PulsarCD is not packaged: dependencies stay
-# in requirements.txt / agent/requirements.txt and pytest settings in pytest.ini.
+# in requirements.txt and pytest settings in pytest.ini. The host agent is Go
+# (agent/, go vet + go test in Dockerfile.agent).
 # scripts/static-checks.sh runs these tools, and the Dockerfile "test" stage
 # runs that script, so a failure stops the test image build.
 
 [tool.ruff]
 target-version = "py311"
-src = [".", "backend", "agent", "shared"]
+src = [".", "backend", "shared"]
 extend-exclude = ["frontend", "docs", "devops"]
 
 [tool.ruff.lint]
@@ -41,7 +42,7 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.11"
-files = ["backend", "agent", "shared"]
+files = ["backend", "shared"]
 # Most third-party packages used here (asyncssh, paramiko,
 # apscheduler, zvec, ...) ship no stubs; treating them as Any is fine.
 ignore_missing_imports = true

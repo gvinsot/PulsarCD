@@ -1,7 +1,7 @@
 """Log, metrics and access-record store on VictoriaLogs.
 
 Agents write container logs, metrics and Traefik access records straight to
-VictoriaLogs (see agent/victorialogs_writer.py); the backend writes the same
+VictoriaLogs (see agent/internal/victorialogs, Go); the backend writes the same
 records when it collects itself, and the pipeline run history
 (run_history.py). Everything is appended; retention is VictoriaLogs'
 ``-retentionPeriod``. This module answers the UI, MCP and AI queries over

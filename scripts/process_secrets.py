@@ -12,7 +12,7 @@ Two patterns are supported:
    The secret is mounted into each service that previously declared the
    variable under ``/run/secrets/<VAR_NAME>``. The application is expected
    to detect this file and load its content as the corresponding env var
-   (see ``backend/config.py`` and ``agent/config.py``).
+   (see ``backend/config.py`` and ``agent/internal/config/config.go``).
 
 2. Top-level ``secrets:`` entries declared with ``external: true`` whose key
    matches a sensitive suffix are materialized from the process environment.

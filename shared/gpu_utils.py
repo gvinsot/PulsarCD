@@ -1,6 +1,7 @@
 """Shared GPU metrics parsing for PulsarCD.
 
-Common GPU output parsers used by both the backend and agent.
+GPU output parsers of the backend (the Go host agent mirrors them in
+agent/internal/gpu).
 """
 
 from typing import Optional, Tuple

@@ -149,7 +149,7 @@ PulsarCD uses an **agent-based architecture** where lightweight agents run on ea
 
 ### How It Works
 
-1. **Agents** run on each host and:
+1. **Agents** (a single static Go binary, standard library only) run on each host and:
    - Collect Docker container logs and metrics locally
    - Write data directly to VictoriaLogs (no backend bottleneck)
    - Poll the backend for actions (start, stop, restart, exec commands)
@@ -286,8 +286,9 @@ Use Python **3.11.18 or a later 3.11 security release**. Earlier 3.11 releases
 are affected by [CVE-2026-115557](https://www.python.org/downloads/release/python-31118/):
 the SSL module can accept certificate chains containing compromised eMudhra
 intermediate CA keys. Updating Python packages alone does not fix the interpreter.
-Both Docker images use Python 3.11.18; existing backend and agent containers must
-be rebuilt and redeployed to receive the fix.
+The backend image uses Python 3.11.18; existing backend containers must be
+rebuilt and redeployed to receive the fix. The host agent is written in Go and
+does not embed a Python interpreter.
 
 ```bash
 # Create virtual environment
@@ -353,15 +354,19 @@ pulsarcd/
 │   ├── log_store.py        # Log, metrics and access-record queries (VictoriaLogs)
 │   ├── ssh_client.py       # SSH client for remote hosts (legacy)
 │   └── utils.py            # Utility functions
-├── agent/
-│   ├── __init__.py
-│   ├── action_poller.py    # Polls backend for container actions
-│   ├── config.py           # Agent configuration
-│   ├── docker_collector.py # Local Docker log/metrics collection
-│   ├── main.py             # Agent entry point
-│   ├── victorialogs_writer.py # Direct VictoriaLogs writes
-│   ├── requirements.txt    # Agent-specific dependencies
-│   └── utils.py            # Agent utility functions
+├── agent/                  # Host agent (Go, standard library only)
+│   ├── go.mod
+│   ├── cmd/pulsarcd-agent/ # Entry point (signals, logging)
+│   └── internal/
+│       ├── agent/          # Startup, collection loops, shutdown
+│       ├── config/         # AGENT_* settings and Docker secrets
+│       ├── docker/         # Docker Engine API client, log/metrics collection
+│       ├── actions/        # Polls the backend for actions, runs them
+│       ├── victorialogs/   # VictoriaLogs client, record format, writer
+│       ├── logparse/       # Level/HTTP status/JSON parsing (mirrors shared/log_utils.py)
+│       ├── accesslog/      # Traefik/Coraza access records (mirrors shared/access_log.py)
+│       ├── gpu/            # nvidia-smi / rocm-smi
+│       └── hostinfo/       # Disk usage
 ├── frontend/
 │   ├── index.html          # Main HTML page
 │   └── static/
@@ -375,7 +380,7 @@ pulsarcd/
 │   └── docker-compose.swarm.yml  # Docker Swarm deployment (backend + agents, global)
 ├── docker-compose.yml          # Central server deployment (dev/single host)
 ├── Dockerfile                  # Backend/Frontend container
-├── Dockerfile.agent            # Agent container
+├── Dockerfile.agent            # Agent container (runs the Go tests, builds a static binary)
 ├── requirements.txt
 └── README.md
 ```
@@ -760,7 +765,14 @@ All agent configuration is done via environment variables prefixed with `AGENT_`
 | `AGENT_METRICS_INTERVAL` | Metrics collection interval (seconds) | `15` |
 | `AGENT_ACTION_POLL_INTERVAL` | Action polling interval (seconds) | `2` |
 | `AGENT_VICTORIALOGS__URL` | VictoriaLogs base URL | `http://localhost:9428` |
-| `AGENT_LOG_LEVEL` | Logging level (DEBUG, INFO, WARNING, ERROR) | `WARNING` |
+| `AGENT_VICTORIALOGS__USERNAME` / `AGENT_VICTORIALOGS__PASSWORD` | VictoriaLogs basic auth (optional) | - |
+| `AGENT_LOG_LINES_PER_FETCH` | Lines read per container when no position is known | `500` |
+| `AGENT_AUTH_KEY` | Bearer key for the backend agent API (must match `PULSARCD_AUTH__AGENT_KEY`) | - |
+| `AGENT_LOG_LEVEL` | Logging level (DEBUG, INFO, WARNING, ERROR) | `WARNING` (image: `INFO`) |
+
+Any of these can also come from a Docker secret mounted at `/run/secrets/<NAME>`;
+a variable already set in the environment wins. Invalid intervals keep their
+default and are logged as a warning.
 
 ### Legacy Host Configuration Options
 

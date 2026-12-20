@@ -38,7 +38,7 @@ def test_unsafe_decoder_fails_even_with_other_decoder_patched(monkeypatch, packa
 
 @pytest.mark.asyncio
 async def test_aiohttp_brotli_response():
-    """Exercise automatic decoding through the client used by backend and agent."""
+    """Exercise automatic decoding through the backend's HTTP client."""
     import aiohttp
     from aiohttp import web
 

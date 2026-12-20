@@ -1,6 +1,6 @@
 # Développement par agents IA
 
-PulsarCD est un backend Python/FastAPI, un agent de collecte Python et une
+PulsarCD est un backend Python/FastAPI, un agent de collecte Go et une
 interface HTML/CSS/JavaScript sans bundler. Lire ce fichier au démarrage, puis
 les `AGENTS.md` du périmètre modifié. Le guide de travail est
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) ; le README décrit le produit et son
@@ -29,7 +29,7 @@ déploiement.
 | Initialisation et état partagé | `backend/api.py`, `backend/main.py` |
 | Configuration | `backend/config.py`, `backend/config_file.py`, `backend/models.py` |
 | Pipeline et déploiement | `backend/pipeline_runner.py`, `backend/github_service.py`, `scripts/` |
-| Collecte sur les hôtes | `agent/`, `shared/` |
+| Collecte sur les hôtes | `agent/` (Go, voir `agent/AGENTS.md`) |
 | Journaux et historique | `backend/log_store.py`, `backend/run_history.py`, `shared/victorialogs.py` |
 | Interface | `frontend/index.html`, `frontend/static/js/views/`, `frontend/static/css/` |
 | Tests et fixtures | `tests/`, `tests/conftest.py` |
@@ -40,8 +40,9 @@ déploiement.
 - Utiliser `scripts/dev.sh` pour vérifier ce dépôt. `scripts/test.sh` est un
   outil d'orchestration des dépôts déployés : il modifie leur checkout Git et
   lance Docker Compose.
-- Les dépendances runtime restent dans `requirements.txt` et
-  `agent/requirements.txt`, les outils de développement dans `requirements-dev.txt`.
+- Les dépendances runtime restent dans `requirements.txt`, les outils de
+  développement dans `requirements-dev.txt`. L'agent Go n'utilise que la
+  bibliothèque standard ; toute dépendance externe passe par `agent/go.mod`.
   Respecter `security-constraints.txt` et les incompatibilités documentées des
   versions FastAPI/Starlette, Pydantic et httpx.
 - Ne pas introduire un framework frontend, un bundler ou un nouveau gestionnaire
