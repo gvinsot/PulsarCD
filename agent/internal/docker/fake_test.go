@@ -7,9 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/gvinsot/PulsarCD/agent/internal/logparse"
 )
 
 // FakeEngine is a minimal Docker Engine API served on a temporary unix socket.
@@ -29,6 +33,31 @@ type FakeEngine struct {
 func frame(stream byte, payload string) []byte {
 	n := len(payload)
 	return append([]byte{stream, 0, 0, 0, byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}, payload...)
+}
+
+// filterSince keeps the frames at or after since ("seconds.nanoseconds"),
+// like Docker; plain (TTY) streams are returned whole.
+func filterSince(logs []byte, since string) []byte {
+	if since == "" {
+		return logs
+	}
+	sec, nsec, _ := strings.Cut(since, ".")
+	s, _ := strconv.ParseInt(sec, 10, 64)
+	ns, _ := strconv.ParseInt(nsec, 10, 64)
+	from := time.Unix(s, ns)
+	frames, _ := logparse.SplitFrames(logs, false)
+	if len(frames) == 0 {
+		return logs
+	}
+	var out []byte
+	for _, f := range frames {
+		stamp, _, _ := strings.Cut(string(f.Payload), " ")
+		if t, err := time.Parse(time.RFC3339Nano, stamp); err == nil && t.Before(from) {
+			continue
+		}
+		out = append(out, frame(f.Stream, string(f.Payload))...)
+	}
+	return out
 }
 
 func newFakeEngine(t *testing.T) *FakeEngine {
@@ -73,7 +102,7 @@ func (f *FakeEngine) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"message":"No such container: `+id+`"}`, http.StatusNotFound)
 			return
 		}
-		w.Write(logs)
+		w.Write(filterSince(logs, r.URL.Query().Get("since")))
 	case len(parts) == 3 && parts[0] == "containers" && parts[2] == "stats":
 		stats, ok := f.Stats[id]
 		if !ok {

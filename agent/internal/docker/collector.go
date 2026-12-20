@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"math"
@@ -32,6 +33,13 @@ type GPU interface {
 	Processes(ctx context.Context) map[int]*gpu.Process
 }
 
+// position is where a container's next log fetch resumes: after the first
+// seen lines stamped at (all of them when seen is negative).
+type position struct {
+	at   time.Time
+	seen int
+}
+
 // Collector collects this host's container logs and metrics.
 type Collector struct {
 	Docker   *Client
@@ -40,36 +48,37 @@ type Collector struct {
 	DiskPath string
 	Now      func() time.Time
 
-	mu            sync.Mutex
-	lastTimestamp map[string]time.Time // container short id -> newest line sent
-	emptyCycles   map[string]int
-	cycle         int
+	mu          sync.Mutex
+	positions   map[string]position // container short id -> lines already stored
+	emptyCycles map[string]int
+	cycle       int
 }
 
 // NewCollector returns a collector for this host.
 func NewCollector(client *Client, host string, g GPU) *Collector {
 	return &Collector{
 		Docker: client, Host: host, GPU: g, DiskPath: "/", Now: time.Now,
-		lastTimestamp: map[string]time.Time{}, emptyCycles: map[string]int{},
+		positions: map[string]position{}, emptyCycles: map[string]int{},
 	}
 }
 
-// ResumeFrom starts each known container after its newest line already stored.
+// ResumeFrom starts each known container after its newest line already
+// stored; every line stamped at that time counts as stored.
 func (c *Collector) ResumeFrom(positions map[string]time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for id, newest := range positions {
-		if _, ok := c.lastTimestamp[id]; !ok {
-			c.lastTimestamp[id] = newest
+		if _, ok := c.positions[id]; !ok {
+			c.positions[id] = position{at: newest, seen: -1}
 		}
 	}
 }
 
-// Position returns the newest line sent for a container (zero when unknown).
+// Position returns the newest line stored for a container (zero when unknown).
 func (c *Collector) Position(id string) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.lastTimestamp[id]
+	return c.positions[id].at
 }
 
 func running(containers []Container) []Container {
@@ -98,8 +107,14 @@ func forEach(n, limit int, fn func(i int)) {
 	wg.Wait()
 }
 
-// ParseLogs decodes a log fetch of one container into entries.
+// ParseLogs decodes a complete log fetch of one container into entries.
 func (c *Collector) ParseLogs(raw []byte, base logparse.Entry) []logparse.Entry {
+	return c.parseLogs(raw, base, false)
+}
+
+// parseLogs decodes a log fetch; when truncated, the incomplete last line is
+// dropped (an incomplete multiplexed frame is always dropped).
+func (c *Collector) parseLogs(raw []byte, base logparse.Entry, truncated bool) []logparse.Entry {
 	var entries []logparse.Entry
 	add := func(text, stream string) {
 		line := strings.TrimSpace(text)
@@ -124,101 +139,174 @@ func (c *Collector) ParseLogs(raw []byte, base logparse.Entry) []logparse.Entry 
 		return entries
 	}
 	// A container with a TTY writes a plain stream, one line per line.
+	if truncated {
+		if i := bytes.LastIndexByte(raw, '\n'); i >= 0 {
+			raw = raw[:i+1]
+		} else {
+			raw = nil
+		}
+	}
 	for _, line := range strings.Split(logparse.ToText(raw), "\n") {
 		add(line, "stdout")
 	}
 	return entries
 }
 
-// ContainerLogs fetches and parses the logs of one container.
-func (c *Collector) ContainerLogs(ctx context.Context, ct Container, opts LogOptions) ([]logparse.Entry, error) {
-	raw, err := c.Docker.ContainerLogs(ctx, ct.ID, opts)
+// fetchLogs fetches and parses the logs of one container, reporting whether
+// the fetch was cut at the client's LogLimit.
+func (c *Collector) fetchLogs(ctx context.Context, ct Container, opts LogOptions) ([]logparse.Entry, bool, error) {
+	raw, truncated, err := c.Docker.ContainerLogs(ctx, ct.ID, opts)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return c.ParseLogs(raw, logparse.Entry{
+	return c.parseLogs(raw, logparse.Entry{
 		Host: c.Host, ContainerID: ct.ID, ContainerName: ct.Name,
 		ComposeProject: ct.ComposeProject, ComposeService: ct.ComposeService,
-	}), nil
+	}, truncated), truncated, nil
 }
 
-// CollectLogs returns the new log lines of all running containers.
+// ContainerLogs fetches and parses the logs of one container.
+func (c *Collector) ContainerLogs(ctx context.Context, ct Container, opts LogOptions) ([]logparse.Entry, error) {
+	entries, _, err := c.fetchLogs(ctx, ct, opts)
+	return entries, err
+}
+
+// LogBatch is the result of one log collection: the new lines and, for each
+// container that sent some, the position to resume from once they are stored.
+type LogBatch struct {
+	Entries   []logparse.Entry
+	positions map[string]position
+}
+
+// newLines drops the lines of a fetch already stored: Docker's since is
+// inclusive, so a fetch from a position starts with the lines stamped at it.
+func newLines(entries []logparse.Entry, from position) []logparse.Entry {
+	if from.at.IsZero() {
+		return entries
+	}
+	kept := entries[:0]
+	skipped := 0
+	for _, e := range entries {
+		switch {
+		case e.Timestamp.Before(from.at):
+			continue
+		case e.Timestamp.Equal(from.at) && (from.seen < 0 || skipped < from.seen):
+			skipped++
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept
+}
+
+// advance returns the position after entries (not empty), fetched from from.
+func advance(entries []logparse.Entry, from position) position {
+	next := position{at: entries[0].Timestamp}
+	for _, e := range entries {
+		switch {
+		case e.Timestamp.After(next.at):
+			next = position{at: e.Timestamp, seen: 1}
+		case e.Timestamp.Equal(next.at):
+			next.seen++
+		}
+	}
+	if next.at.Equal(from.at) {
+		if from.seen < 0 {
+			next.seen = -1
+		} else {
+			next.seen += from.seen
+		}
+	}
+	return next
+}
+
+// CollectLogs returns the new log lines of all running containers. The
+// positions only move once the batch is passed to Commit, after it is
+// stored: a failed write leaves them in place and the same lines are fetched
+// again on the next cycle.
 //
-// Docker's since has a one-second resolution, so the lines of the newest
-// second already sent come back on the next fetch: they are dropped here, the
-// store keeping every line it receives.
-func (c *Collector) CollectLogs(ctx context.Context, tail int) ([]logparse.Entry, error) {
+// A fetch cut at the client's LogLimit keeps its complete lines; the next one
+// resumes right after them, even inside a burst of lines sharing a timestamp.
+func (c *Collector) CollectLogs(ctx context.Context, tail int) (LogBatch, error) {
+	batch := LogBatch{positions: map[string]position{}}
 	all, err := c.Docker.ListContainers(ctx)
 	if err != nil {
-		return nil, err
+		return batch, err
 	}
 	live := running(all)
 
 	c.mu.Lock()
 	c.cycle++
 	cycle := c.cycle
-	since := make([]time.Time, len(live))
+	from := make([]position, len(live))
 	for i, ct := range live {
-		last, ok := c.lastTimestamp[ct.ID]
+		last, ok := c.positions[ct.ID]
 		if ok && c.emptyCycles[ct.ID] >= StaleCyclesThreshold {
 			slog.Warn("Resetting stale log timestamp", "container", ct.Name, "container_id", ct.ID,
-				"stale_since", last.Format(time.RFC3339Nano), "empty_cycles", c.emptyCycles[ct.ID])
-			delete(c.lastTimestamp, ct.ID)
+				"stale_since", last.at.Format(time.RFC3339Nano), "empty_cycles", c.emptyCycles[ct.ID])
+			delete(c.positions, ct.ID)
 			c.emptyCycles[ct.ID] = 0
-			last = time.Time{}
+			last = position{}
 		}
-		since[i] = last
+		from[i] = last
 	}
 	c.mu.Unlock()
 
 	results := make([][]logparse.Entry, len(live))
+	failed := make([]bool, len(live))
+	stuck := make([]bool, len(live))
 	forEach(len(live), LogConcurrency, func(i int) {
-		opts := LogOptions{Since: since[i]}
-		if since[i].IsZero() {
+		opts := LogOptions{Since: from[i].at}
+		if from[i].at.IsZero() {
 			opts.Tail = tail
 		}
-		entries, err := c.ContainerLogs(ctx, live[i], opts)
+		entries, truncated, err := c.fetchLogs(ctx, live[i], opts)
 		if err != nil {
 			slog.Error("Failed to get container logs", "container", live[i].ID, "error", err)
+			failed[i] = true
 			return
 		}
-		if !since[i].IsZero() {
-			kept := entries[:0]
-			for _, e := range entries {
-				if e.Timestamp.After(since[i]) {
-					kept = append(kept, e)
-				}
+		entries = newLines(entries, from[i])
+		if truncated {
+			if len(entries) == 0 && !from[i].at.IsZero() {
+				// More than LogLimit bytes of lines share the position's
+				// timestamp: the fetch cannot get past them.
+				stuck[i] = true
+			} else {
+				slog.Warn("Log fetch truncated; the rest is read on the next cycle",
+					"container", live[i].Name, "container_id", live[i].ID, "lines", len(entries))
 			}
-			entries = kept
 		}
 		results[i] = entries
 	})
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var out []logparse.Entry
 	withLogs := 0
 	for i, ct := range live {
 		entries := results[i]
-		if len(entries) == 0 {
-			c.emptyCycles[ct.ID]++
+		if stuck[i] {
+			skip := position{at: from[i].at.Add(time.Nanosecond)}
+			slog.Error("Log lines sharing one timestamp exceed the fetch limit; skipping the rest of them",
+				"container", ct.Name, "container_id", ct.ID, "timestamp", from[i].at.Format(time.RFC3339Nano))
+			c.positions[ct.ID] = skip
 			continue
 		}
-		out = append(out, entries...)
-		withLogs++
-		newest := entries[0].Timestamp
-		for _, e := range entries[1:] {
-			if e.Timestamp.After(newest) {
-				newest = e.Timestamp
+		if len(entries) == 0 {
+			if !failed[i] {
+				c.emptyCycles[ct.ID]++
 			}
+			continue
 		}
-		c.lastTimestamp[ct.ID] = newest
+		batch.Entries = append(batch.Entries, entries...)
+		batch.positions[ct.ID] = advance(entries, from[i])
 		c.emptyCycles[ct.ID] = 0
+		withLogs++
 	}
 
 	if cycle%10 == 0 {
 		slog.Warn("[diagnostic] Log collection status", "cycle", cycle, "running_containers", len(live),
-			"containers_with_logs", withLogs, "total_logs", len(out), "tracked_containers", len(c.lastTimestamp))
+			"containers_with_logs", withLogs, "total_logs", len(batch.Entries), "tracked_containers", len(c.positions))
 	}
 
 	// Forget containers that are gone.
@@ -226,10 +314,9 @@ func (c *Collector) CollectLogs(ctx context.Context, tail int) ([]logparse.Entry
 	for _, ct := range live {
 		alive[ct.ID] = true
 	}
-	for id := range c.lastTimestamp {
+	for id := range c.positions {
 		if !alive[id] {
-			delete(c.lastTimestamp, id)
-			delete(c.emptyCycles, id)
+			delete(c.positions, id)
 		}
 	}
 	for id := range c.emptyCycles {
@@ -237,7 +324,20 @@ func (c *Collector) CollectLogs(ctx context.Context, tail int) ([]logparse.Entry
 			delete(c.emptyCycles, id)
 		}
 	}
-	return out, nil
+	return batch, nil
+}
+
+// Commit moves the positions past a batch once its lines are stored. A
+// position never moves backwards.
+func (c *Collector) Commit(batch LogBatch) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, next := range batch.positions {
+		cur, ok := c.positions[id]
+		if !ok || next.at.After(cur.at) || (next.at.Equal(cur.at) && cur.seen >= 0 && (next.seen < 0 || next.seen > cur.seen)) {
+			c.positions[id] = next
+		}
+	}
 }
 
 func round(v float64, digits int) float64 {

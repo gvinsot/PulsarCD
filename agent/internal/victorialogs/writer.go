@@ -88,9 +88,9 @@ func (w *Writer) CountRecentLogs(ctx context.Context, minutes int) int64 {
 
 // IndexLogs appends log lines; Traefik requests and WAF blocks also become
 // access records. Returns the number of log lines written.
-func (w *Writer) IndexLogs(ctx context.Context, entries []logparse.Entry) int {
+func (w *Writer) IndexLogs(ctx context.Context, entries []logparse.Entry) (int, error) {
 	if len(entries) == 0 {
-		return 0
+		return 0, nil
 	}
 	logs := make([]Row, 0, len(entries))
 	var access []Row
@@ -103,7 +103,7 @@ func (w *Writer) IndexLogs(ctx context.Context, entries []logparse.Entry) int {
 	written, err := w.Client.Insert(ctx, logs, KindLog)
 	if err != nil {
 		slog.Error("Failed to index logs", "error", err)
-		return 0
+		return 0, err
 	}
 	if len(access) > 0 {
 		if _, err := w.Client.Insert(ctx, access, KindAccess); err != nil {
@@ -113,7 +113,7 @@ func (w *Writer) IndexLogs(ctx context.Context, entries []logparse.Entry) int {
 	if n := w.writeCount.Add(1); n%50 == 0 {
 		slog.Warn("[periodic] Indexed logs", "write_num", n, "count", written, "access", len(access))
 	}
-	return written
+	return written, nil
 }
 
 // IndexMetrics appends one host sample and every container's sample, two

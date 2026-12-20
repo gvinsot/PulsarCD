@@ -13,6 +13,11 @@
 - `internal/logparse` et `internal/accesslog` reproduisent
   `shared/log_utils.py` et `shared/access_log.py`, encore utilisés par le
   backend. Une règle modifiée d'un côté doit l'être de l'autre.
+- Aucune ligne de journal ne doit être perdue ni envoyée deux fois : la
+  position d'un conteneur (horodatage + lignes déjà envoyées à cet horodatage)
+  n'avance que par `Collector.Commit`, après une écriture VictoriaLogs réussie.
+  Une lecture Docker coupée à `Client.LogLimit` est détectée ; la ligne
+  incomplète est écartée et relue au cycle suivant.
 - Garder des délais sur chaque appel réseau, l'arrêt propre sur SIGTERM
   (contexte annulé) et la concurrence bornée des requêtes Docker. Un identifiant
   de conteneur reçu du backend est toujours échappé dans le chemin de l'API.

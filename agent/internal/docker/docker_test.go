@@ -29,6 +29,17 @@ func newCollector(t *testing.T, f *FakeEngine) *Collector {
 	return c
 }
 
+// collect runs one log cycle whose lines are stored successfully.
+func collect(t *testing.T, c *Collector, tail int) []logparse.Entry {
+	t.Helper()
+	batch, err := c.CollectLogs(ctx, tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Commit(batch)
+	return batch.Entries
+}
+
 func TestNewClientURLs(t *testing.T) {
 	for raw, base := range map[string]string{
 		"unix:///var/run/docker.sock": "http://docker",
@@ -81,10 +92,7 @@ func TestCollectLogsResumesWithoutDuplicates(t *testing.T) {
 		frame(2, "2026-01-01T00:00:01.200000000Z \x1b[31mERROR\x1b[0m second\n")...)
 	c := newCollector(t, f)
 
-	entries, err := c.CollectLogs(ctx, 500)
-	if err != nil {
-		t.Fatal(err)
-	}
+	entries := collect(t, c, 500)
 	if len(entries) != 2 || entries[1].Stream != "stderr" || entries[1].Level != "ERROR" ||
 		entries[1].Message != "ERROR second" || entries[0].ComposeProject != "p" || entries[0].Host != "server-a" {
 		t.Fatalf("entries %+v", entries)
@@ -93,16 +101,17 @@ func TestCollectLogsResumesWithoutDuplicates(t *testing.T) {
 		t.Fatalf("first fetch must use the tail: %v", reqs)
 	}
 
-	// Docker returns the newest second again: only the new line is kept.
+	// Docker's since is inclusive: the line at the position comes back and
+	// only the new line is kept.
 	f.mu.Lock()
 	f.Logs["aaaaaaaaaaaa"] = append(f.Logs["aaaaaaaaaaaa"], frame(1, "2026-01-01T00:00:01.300000000Z third\n")...)
 	f.mu.Unlock()
-	entries, _ = c.CollectLogs(ctx, 500)
+	entries = collect(t, c, 500)
 	if len(entries) != 1 || entries[0].Message != "third" {
 		t.Fatalf("entries %+v", entries)
 	}
 	reqs := f.requests()
-	if last := reqs[len(reqs)-1]; !strings.HasSuffix(last, "&since=1767225601") {
+	if last := reqs[len(reqs)-1]; !strings.HasSuffix(last, "&since=1767225601.200000000") {
 		t.Fatalf("resume must use since: %s", last)
 	}
 }
@@ -115,12 +124,12 @@ func TestResumeFromAndStaleReset(t *testing.T) {
 	c.ResumeFrom(map[string]time.Time{"aaaaaaaaaaaa": time.Date(2026, 1, 1, 0, 0, 1, 100000000, time.UTC)})
 
 	for i := 0; i < StaleCyclesThreshold; i++ {
-		if entries, _ := c.CollectLogs(ctx, 10); len(entries) != 0 {
+		if entries := collect(t, c, 10); len(entries) != 0 {
 			t.Fatalf("cycle %d re-sent %+v", i, entries)
 		}
 	}
 	// The position is now stale: the tail is read again.
-	entries, _ := c.CollectLogs(ctx, 10)
+	entries := collect(t, c, 10)
 	if len(entries) != 1 {
 		t.Fatalf("entries %+v", entries)
 	}
@@ -135,14 +144,14 @@ func TestPositionsOfRemovedContainersAreForgotten(t *testing.T) {
 	f.Containers = []map[string]any{container("aaaaaaaaaaaa", "web", "running", nil)}
 	f.Logs["aaaaaaaaaaaa"] = frame(1, "2026-01-01T00:00:01Z x\n")
 	c := newCollector(t, f)
-	c.CollectLogs(ctx, 10)
+	collect(t, c, 10)
 	if c.Position("aaaaaaaaaaaa").IsZero() {
 		t.Fatal("position not recorded")
 	}
 	f.mu.Lock()
 	f.Containers = nil
 	f.mu.Unlock()
-	c.CollectLogs(ctx, 10)
+	collect(t, c, 10)
 	if !c.Position("aaaaaaaaaaaa").IsZero() {
 		t.Fatal("position of a removed container kept")
 	}
@@ -287,5 +296,146 @@ func TestParseExecOutput(t *testing.T) {
 	raw := append(frame(1, "a"), []byte("tail")...)
 	if got := ParseExecOutput(raw); got != "atail" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestUncommittedBatchIsFetchedAgain(t *testing.T) {
+	f := newFakeEngine(t)
+	f.Containers = []map[string]any{container("aaaaaaaaaaaa", "web", "running", nil)}
+	f.Logs["aaaaaaaaaaaa"] = frame(1, "2026-01-01T00:00:01.100000000Z one\n")
+	c := newCollector(t, f)
+
+	// The batch is not committed (failed write): the position does not move
+	// and the same line comes back.
+	batch, err := c.CollectLogs(ctx, 10)
+	if err != nil || len(batch.Entries) != 1 {
+		t.Fatalf("batch %+v, %v", batch, err)
+	}
+	if !c.Position("aaaaaaaaaaaa").IsZero() {
+		t.Fatal("position moved before the batch was stored")
+	}
+	if entries := collect(t, c, 10); len(entries) != 1 || entries[0].Message != "one" {
+		t.Fatalf("line lost after a failed write: %+v", entries)
+	}
+	if entries := collect(t, c, 10); len(entries) != 0 {
+		t.Fatalf("stored line sent again: %+v", entries)
+	}
+
+	// Commit never moves a position backwards.
+	c.Commit(LogBatch{positions: map[string]position{"aaaaaaaaaaaa": {at: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), seen: 1}}})
+	if got := c.Position("aaaaaaaaaaaa"); !got.Equal(time.Date(2026, 1, 1, 0, 0, 1, 100000000, time.UTC)) {
+		t.Fatalf("position %v", got)
+	}
+}
+
+func TestTruncatedFetchesLoseNothing(t *testing.T) {
+	f := newFakeEngine(t)
+	f.Containers = []map[string]any{container("aaaaaaaaaaaa", "web", "running", nil)}
+	// Bursts of lines sharing one timestamp, so that cuts fall inside them.
+	var want []string
+	var logs []byte
+	for i := 0; i < 60; i++ {
+		stamp := time.Date(2026, 1, 1, 0, 0, 1+i/4, (i/4)*1000, time.UTC).Format(time.RFC3339Nano)
+		msg := "line-" + strings.Repeat("x", i%7) + "-" + string(rune('A'+i%26)) + "-" + time.Duration(i).String()
+		want = append(want, msg)
+		logs = append(logs, frame(byte(1+i%2), stamp+" "+msg+"\n")...)
+	}
+	f.Logs["aaaaaaaaaaaa"] = logs
+	c := newCollector(t, f)
+	c.Docker.LogLimit = 300 // a few lines per fetch
+
+	seen := map[string]int{}
+	var got []string
+	for cycle := 0; cycle < 100; cycle++ {
+		entries := collect(t, c, 0)
+		for _, e := range entries {
+			seen[e.Message]++
+			got = append(got, e.Message)
+		}
+		if len(entries) == 0 {
+			break
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d lines, want %d: %v", len(got), len(want), got)
+	}
+	for i, msg := range want {
+		if seen[msg] != 1 || got[i] != msg {
+			t.Fatalf("line %d %q seen %d times (got %q)", i, msg, seen[msg], got[i])
+		}
+	}
+}
+
+func TestTruncatedSingleTimestampProgresses(t *testing.T) {
+	f := newFakeEngine(t)
+	f.Containers = []map[string]any{container("aaaaaaaaaaaa", "web", "running", nil)}
+	var logs []byte
+	for i := 0; i < 20; i++ {
+		logs = append(logs, frame(1, "2026-01-01T00:00:01Z same\n")...)
+	}
+	logs = append(logs, frame(1, "2026-01-01T00:00:02Z later\n")...)
+	f.Logs["aaaaaaaaaaaa"] = logs
+	c := newCollector(t, f)
+	c.Docker.LogLimit = 100
+
+	if entries := collect(t, c, 0); len(entries) == 0 {
+		t.Fatal("a fetch holding a single timestamp must still progress")
+	}
+	var last []logparse.Entry
+	for i := 0; i < 5 && len(last) == 0; i++ {
+		last = collect(t, c, 0)
+	}
+	if len(last) != 1 || last[0].Message != "later" {
+		t.Fatalf("entries %+v", last)
+	}
+}
+
+func TestTruncatedTTYDropsPartialLine(t *testing.T) {
+	c := &Collector{Now: time.Now}
+	raw := []byte("2026-01-01T00:00:01Z one\n2026-01-01T00:00:02Z two\n2026-01-01T00:00:03Z thr")
+	if entries := c.parseLogs(raw, logparse.Entry{}, true); len(entries) != 2 || entries[1].Message != "two" {
+		t.Fatalf("entries %+v", entries)
+	}
+	if entries := c.parseLogs(raw, logparse.Entry{}, false); len(entries) != 3 {
+		t.Fatalf("complete stream: entries %+v", entries)
+	}
+	if entries := c.parseLogs([]byte("2026-01-01T00:00:01Z partial"), logparse.Entry{}, true); len(entries) != 0 {
+		t.Fatalf("partial only: entries %+v", entries)
+	}
+}
+
+func TestContainerLogsReportsTruncation(t *testing.T) {
+	f := newFakeEngine(t)
+	f.Logs["aaaaaaaaaaaa"] = []byte("0123456789")
+	c := newCollector(t, f)
+	for limit, want := range map[int64]bool{9: true, 10: false, 11: false} {
+		c.Docker.LogLimit = limit
+		data, truncated, err := c.Docker.ContainerLogs(ctx, "aaaaaaaaaaaa", LogOptions{})
+		if err != nil || truncated != want || int64(len(data)) > limit {
+			t.Fatalf("limit %d: %q truncated=%v err=%v", limit, data, truncated, err)
+		}
+	}
+}
+
+func TestOversizedBurstAtPositionIsSkipped(t *testing.T) {
+	f := newFakeEngine(t)
+	f.Containers = []map[string]any{container("aaaaaaaaaaaa", "web", "running", nil)}
+	var logs []byte
+	for i := 0; i < 20; i++ {
+		logs = append(logs, frame(1, "2026-01-01T00:00:01Z same\n")...)
+	}
+	logs = append(logs, frame(1, "2026-01-01T00:00:02Z later\n")...)
+	f.Logs["aaaaaaaaaaaa"] = logs
+	c := newCollector(t, f)
+	c.Docker.LogLimit = 100
+	// After a restart every line at the stored timestamp counts as sent, and
+	// they exceed one fetch: the collector must not stay blocked on them.
+	c.ResumeFrom(map[string]time.Time{"aaaaaaaaaaaa": time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC)})
+	var entries []logparse.Entry
+	for i := 0; i < 3 && len(entries) == 0; i++ {
+		entries = collect(t, c, 0)
+	}
+	if len(entries) != 1 || entries[0].Message != "later" {
+		t.Fatalf("entries %+v", entries)
 	}
 }

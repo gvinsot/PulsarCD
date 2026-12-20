@@ -220,3 +220,69 @@ func TestInvalidDockerURL(t *testing.T) {
 		t.Fatal("invalid Docker URL accepted")
 	}
 }
+
+// flakyStore is a VictoriaLogs insert endpoint that fails while down is set.
+type flakyStore struct {
+	mu    sync.Mutex
+	down  bool
+	lines []string
+}
+
+func (s *flakyStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.down {
+		http.Error(w, "disk full", http.StatusServiceUnavailable)
+		return
+	}
+	if r.URL.Path == "/insert/jsonline" && strings.Contains(r.URL.Query().Get("_stream_fields"), "container_name") {
+		dec := json.NewDecoder(r.Body)
+		for {
+			var row map[string]any
+			if dec.Decode(&row) != nil {
+				break
+			}
+			s.lines = append(s.lines, fmt.Sprint(row["_msg"]))
+		}
+	}
+}
+
+func TestFailedWriteIsRetried(t *testing.T) {
+	eng := &engine{}
+	eng.append("2026-01-01T00:00:01.1Z one", "2026-01-01T00:00:01.2Z two")
+	dockerSrv := httptest.NewServer(eng)
+	defer dockerSrv.Close()
+	store := &flakyStore{down: true}
+	storeSrv := httptest.NewServer(store)
+	defer storeSrv.Close()
+
+	cfg, _ := config.Load(func(string) string { return "" })
+	cfg.DockerURL = dockerSrv.URL
+	cfg.VictoriaLogsURL = storeSrv.URL
+	a, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	cycle := a.logCycle()
+	ctx := context.Background()
+
+	cycle(ctx) // the write fails: the lines must not be considered sent
+	cycle(ctx)
+	if !a.Collector.Position("aaaaaaaaaaaa").IsZero() {
+		t.Fatal("position moved past lines that were not stored")
+	}
+	store.mu.Lock()
+	store.down = false
+	store.mu.Unlock()
+	cycle(ctx)
+	eng.append("2026-01-01T00:00:01.3Z three")
+	cycle(ctx)
+	cycle(ctx)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if got := strings.Join(store.lines, ","); got != "one,two,three" {
+		t.Fatalf("stored %q, want one,two,three", got)
+	}
+}

@@ -32,8 +32,8 @@ func TestAgainstVictoriaLogs(t *testing.T) {
 			Message:      `{"ClientHost":"8.8.8.8","DownstreamStatus":200,"RequestPath":"/"}`,
 			ParsedFields: map[string]any{"ClientHost": "8.8.8.8", "DownstreamStatus": 200, "RequestPath": "/"}},
 	}
-	if n := w.IndexLogs(ctx, entries); n != 3 {
-		t.Fatalf("indexed %d", n)
+	if n, err := w.IndexLogs(ctx, entries); n != 3 || err != nil {
+		t.Fatalf("indexed %d, %v", n, err)
 	}
 	err := w.IndexMetrics(ctx, time.Now(), Row{"host": "it-host", "cpu_percent": 12.5},
 		[]Row{{"host": "it-host", "container_id": "c1", "container_name": "web.1", "cpu_percent": 3.25}})

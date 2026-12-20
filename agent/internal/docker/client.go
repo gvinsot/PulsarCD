@@ -25,9 +25,9 @@ const (
 	LogsTimeout    = 60 * time.Second
 	ExecTimeout    = 5 * time.Minute
 
-	// MaxLogBytes caps one log fetch (the agent runs with a 256 MiB limit);
-	// the next fetch resumes after the newest line read, so nothing is
-	// skipped, only spread over cycles.
+	// MaxLogBytes is the default cap of one log fetch (the agent runs with a
+	// 256 MiB limit). A truncated fetch is detected and the collector resumes
+	// before the cut, so nothing is skipped, only spread over cycles.
 	MaxLogBytes = 16 << 20
 	// MaxExecBytes caps the output of one exec action.
 	MaxExecBytes = 16 << 20
@@ -37,6 +37,8 @@ const (
 type Client struct {
 	BaseURL string
 	HTTP    *http.Client
+	// LogLimit caps the bytes read by one ContainerLogs call (MaxLogBytes).
+	LogLimit int64
 }
 
 // NewClient returns a client for unix:///path, tcp://host:port or http(s):// URLs.
@@ -53,11 +55,11 @@ func NewClient(dockerURL string) (*Client, error) {
 		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "unix", socket)
 		}
-		return &Client{BaseURL: "http://docker", HTTP: &http.Client{Transport: transport}}, nil
+		return &Client{BaseURL: "http://docker", HTTP: &http.Client{Transport: transport}, LogLimit: MaxLogBytes}, nil
 	case strings.HasPrefix(dockerURL, "tcp://"):
-		return &Client{BaseURL: "http://" + strings.TrimPrefix(dockerURL, "tcp://"), HTTP: &http.Client{Transport: transport}}, nil
+		return &Client{BaseURL: "http://" + strings.TrimPrefix(dockerURL, "tcp://"), HTTP: &http.Client{Transport: transport}, LogLimit: MaxLogBytes}, nil
 	case strings.HasPrefix(dockerURL, "http://"), strings.HasPrefix(dockerURL, "https://"):
-		return &Client{BaseURL: strings.TrimRight(dockerURL, "/"), HTTP: &http.Client{Transport: transport}}, nil
+		return &Client{BaseURL: strings.TrimRight(dockerURL, "/"), HTTP: &http.Client{Transport: transport}, LogLimit: MaxLogBytes}, nil
 	}
 	return nil, fmt.Errorf("unsupported Docker URL %q (unix://, tcp:// or http(s)://)", dockerURL)
 }
@@ -84,6 +86,12 @@ func (e *APIError) Error() string {
 // Do sends a request and returns the status and up to limit bytes of body.
 // Transport failures return an error; HTTP statuses are left to the caller.
 func (c *Client) Do(ctx context.Context, method, path string, body any, timeout time.Duration, limit int64) (int, []byte, error) {
+	status, data, _, err := c.do(ctx, method, path, body, timeout, limit)
+	return status, data, err
+}
+
+// do is Do that also reports whether the body was cut at limit bytes.
+func (c *Client) do(ctx context.Context, method, path string, body any, timeout time.Duration, limit int64) (int, []byte, bool, error) {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
@@ -94,31 +102,39 @@ func (c *Client) Do(ctx context.Context, method, path string, body any, timeout 
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, false, err
 		}
 		reader = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, reader)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 	defer resp.Body.Close()
 	if limit <= 0 {
 		limit = 32 << 20
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
-	if err != nil && len(data) == 0 {
-		return resp.StatusCode, nil, err
+	// One byte more than the limit tells a cut body from one of exactly limit bytes.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	truncated := int64(len(data)) > limit
+	if truncated {
+		data = data[:limit]
 	}
-	// A truncated or interrupted body still carries what was read.
-	return resp.StatusCode, data, nil
+	if err != nil {
+		if len(data) == 0 {
+			return resp.StatusCode, nil, false, err
+		}
+		// An interrupted body still carries what was read, but may end mid-line.
+		truncated = true
+	}
+	return resp.StatusCode, data, truncated, nil
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, out any) error {
@@ -277,29 +293,41 @@ func (c *Client) ContainerStats(ctx context.Context, id string) (*RawStats, erro
 	return &stats, nil
 }
 
-// LogOptions selects the lines of a log fetch: Since (whole seconds, Docker's
-// resolution) when set, else the last Tail lines (all lines when Tail is 0).
+// LogOptions selects the lines of a log fetch: those at or after Since
+// (nanosecond resolution) when set, else the last Tail lines (all lines when
+// Tail is 0).
 type LogOptions struct {
 	Since time.Time
 	Tail  int
 }
 
-// ContainerLogs returns the raw log stream of a container, timestamps included.
-func (c *Client) ContainerLogs(ctx context.Context, id string, opts LogOptions) ([]byte, error) {
+// FormatSince renders a time as Docker's "seconds.nanoseconds" timestamp.
+func FormatSince(t time.Time) string {
+	return fmt.Sprintf("%d.%09d", t.Unix(), t.Nanosecond())
+}
+
+// ContainerLogs returns the raw log stream of a container, timestamps
+// included, and whether it was cut at LogLimit bytes (the last line may then
+// be incomplete and later lines are missing).
+func (c *Client) ContainerLogs(ctx context.Context, id string, opts LogOptions) ([]byte, bool, error) {
 	params := "timestamps=true&stdout=true&stderr=true"
 	if !opts.Since.IsZero() {
-		params += "&since=" + strconv.FormatInt(opts.Since.Unix(), 10)
+		params += "&since=" + FormatSince(opts.Since)
 	} else if opts.Tail > 0 {
 		params += "&tail=" + strconv.Itoa(opts.Tail)
 	}
-	status, data, err := c.Do(ctx, http.MethodGet, "/containers/"+idPath(id)+"/logs?"+params, nil, LogsTimeout, MaxLogBytes)
+	limit := c.LogLimit
+	if limit <= 0 {
+		limit = MaxLogBytes
+	}
+	status, data, truncated, err := c.do(ctx, http.MethodGet, "/containers/"+idPath(id)+"/logs?"+params, nil, LogsTimeout, limit)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if status != http.StatusOK {
-		return nil, &APIError{Status: status, Body: string(data)}
+		return nil, false, &APIError{Status: status, Body: string(data)}
 	}
-	return data, nil
+	return data, truncated, nil
 }
 
 // ValidContainerActions are the lifecycle actions an agent accepts.

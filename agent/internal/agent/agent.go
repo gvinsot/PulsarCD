@@ -145,7 +145,7 @@ func (a *Agent) logCycle() func(context.Context) {
 	cycle := 0
 	return func(ctx context.Context) {
 		cycle++
-		entries, err := a.Collector.CollectLogs(ctx, a.Config.LogLinesPerFetch)
+		batch, err := a.Collector.CollectLogs(ctx, a.Config.LogLinesPerFetch)
 		if err != nil {
 			if ctx.Err() == nil {
 				slog.Error("Log collection error", "error", err, "cycle", cycle)
@@ -153,11 +153,18 @@ func (a *Agent) logCycle() func(context.Context) {
 			return
 		}
 		indexed := 0
-		if len(entries) > 0 {
-			indexed = a.Writer.IndexLogs(ctx, entries)
+		if len(batch.Entries) > 0 {
+			// Positions only move past stored lines: after a failed write the
+			// same lines are fetched again on the next cycle.
+			if indexed, err = a.Writer.IndexLogs(ctx, batch.Entries); err != nil {
+				slog.Error("Log lines not stored; they will be fetched again", "error", err,
+					"cycle", cycle, "lines", len(batch.Entries))
+			} else {
+				a.Collector.Commit(batch)
+			}
 		}
 		// Always at WARNING: silent failures are the worst kind.
-		slog.Warn("Log cycle", "cycle", cycle, "collected", len(entries), "indexed", indexed)
+		slog.Warn("Log cycle", "cycle", cycle, "collected", len(batch.Entries), "indexed", indexed)
 		if cycle%10 == 0 {
 			slog.Warn("Lines stored over the last 5 minutes", "count", a.Writer.CountRecentLogs(ctx, 5), "cycle", cycle)
 		}

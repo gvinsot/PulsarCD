@@ -121,9 +121,9 @@ func newFake(t *testing.T) (*fakeVL, *Writer) {
 func TestIndexLogsWritesAccessRecords(t *testing.T) {
 	f, w := newFake(t)
 	coraza := `ERR [client "45.148.10.38"] Coraza: Access denied [id "1003"] [uri "/x"]`
-	n := w.IndexLogs(context.Background(), []logparse.Entry{entry(traefikLine), entry("plain"), entry(coraza)})
-	if n != 3 {
-		t.Fatalf("indexed %d", n)
+	n, err := w.IndexLogs(context.Background(), []logparse.Entry{entry(traefikLine), entry("plain"), entry(coraza)})
+	if n != 3 || err != nil {
+		t.Fatalf("indexed %d, %v", n, err)
 	}
 	logs := f.inserts["kind,host,container_name"]
 	access := f.inserts["kind,host"]
@@ -175,8 +175,8 @@ func TestErrorsAreReported(t *testing.T) {
 	}))
 	defer srv.Close()
 	w := NewWriter(NewClient(srv.URL, "", ""), "h")
-	if n := w.IndexLogs(context.Background(), []logparse.Entry{entry("x")}); n != 0 {
-		t.Fatalf("indexed %d", n)
+	if n, err := w.IndexLogs(context.Background(), []logparse.Entry{entry("x")}); n != 0 || err == nil {
+		t.Fatalf("indexed %d, %v: a failed write must be reported", n, err)
 	}
 	if err := w.Initialize(context.Background()); err == nil {
 		t.Fatal("unhealthy VictoriaLogs accepted")
