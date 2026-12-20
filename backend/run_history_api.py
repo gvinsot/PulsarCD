@@ -85,6 +85,22 @@ async def list_pipeline_run_repos() -> Dict[str, List[str]]:
         raise HTTPException(status_code=502, detail="Pipeline run history query failed")
 
 
+@router.get("/runs/stats")
+async def pipeline_run_duration_stats(
+    stage: str = Query(default="build", pattern=_STAGE_PATTERN),
+    repo: Optional[str] = Query(default=None, max_length=200),
+    days: int = Query(default=30, ge=1, le=run_history.MAX_STATS_DAYS),
+    bucket: str = Query(default="day", pattern="^(day|week)$"),
+) -> Dict[str, Any]:
+    """Median and p90 duration of successful runs per repo, per day or week."""
+    rec = _recorder()
+    try:
+        return await rec.duration_stats(stage=stage, repo=repo, days=days, bucket=bucket)
+    except Exception as e:
+        logger.error("Pipeline run duration stats failed", error=str(e))
+        raise HTTPException(status_code=502, detail="Pipeline run history query failed")
+
+
 @router.get("/runs/{run_id}")
 async def get_pipeline_run(
     run_id: str,

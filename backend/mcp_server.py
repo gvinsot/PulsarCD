@@ -1101,7 +1101,11 @@ async def get_pipeline_status(repo_name: Optional[str] = None) -> str:
         "List past pipeline runs (build / test / qa / deploy), most recent "
         "first, from the persistent run history: repo, stage, version, commit, "
         "trigger (manual / auto / webhook / mcp), actor, start time, duration, "
-        "status and, for failures, an error excerpt. Unlike get_pipeline_status "
+        "status, for failures an error excerpt, and for builds `phases`: the "
+        "duration of each build step ([{name, duration_seconds}]: git-checkout, "
+        "builder-setup, registry-check, bake:<service>, compose-build, "
+        "push-tags, git-tag; empty for runs recorded before phases existed). "
+        "Unlike get_pipeline_status "
         "(current state only) this covers months of history, so use it to "
         "answer 'what was deployed before the outage': pass last_hours and "
         "stage='deploy'. `query` full-text searches the stored logs and error "
@@ -1144,7 +1148,9 @@ async def get_pipeline_history(
     description=(
         "Return one recorded pipeline run (from get_pipeline_history) with a "
         "window of its stored log. By default the last 200 lines, where a "
-        "failure usually is; pass log_offset >= 0 to read from the start."
+        "failure usually is; pass log_offset >= 0 to read from the start. "
+        "run.phases breaks a build's duration down by step, which explains a "
+        "slow build without reading its log."
     )
 )
 async def get_pipeline_run(run_id: str, log_offset: int = -200, log_limit: int = 200) -> str:

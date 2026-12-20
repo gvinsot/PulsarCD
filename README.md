@@ -68,7 +68,7 @@ For production? Not yet. But the gap is closing fast. And when it does, PulsarCD
 - **Environment Management**: Configure environment variables per stack
 - **Tag Selection**: Deploy specific versions or latest builds
 - **Verified Deploys & Auto-Rollback**: A deploy only succeeds once every service runs the new version (and an optional health URL answers); otherwise the previous version is redeployed automatically — see [Post-deploy verification and rollback](#post-deploy-verification-and-rollback)
-- **Run History**: Every build, test, QA and deploy run is kept in VictoriaLogs with its full, searchable log (who/what triggered it, version, commit, duration, error excerpt) - Stacks > History
+- **Run History**: Every build, test, QA and deploy run is kept in VictoriaLogs with its full, searchable log (who/what triggered it, version, commit, duration, error excerpt). Builds also record the duration of each step (`##pulsarcd-phase <name> start|end <epoch>` markers printed by `scripts/build-push.sh`: git-checkout, builder-setup, registry-check, bake:<service>, compose-build, push-tags, git-tag), shown per run with a median/p90 build-duration chart per stack - Stacks > History
 - **Notifications**: Pipeline failures, automatic edge bans and recurring errors pushed to ntfy, a Discord/Slack webhook or e-mail (see [Notifications](#notifications))
 - **Branch Previews**: Deploy any branch as an isolated preview at `<branch-slug>.<your-host>`, with automatic expiry (see [Preview environments](#preview-environments))
 
@@ -452,7 +452,8 @@ use the selected daemon/node's API. Fields that the connection cannot report
 | `/api/webhooks/github` | POST | GitHub push webhook (HMAC-signed, no session; see "Instant builds on push") |
 | `/api/pipeline/runs` | GET | Pipeline run history; filters `repo`, `stage`, `status`, `trigger`, `since`/`until`/`hours`, full-text `q` (logs, error excerpt, version, commit), `page`/`page_size` |
 | `/api/pipeline/runs/repos` | GET | Repositories with recorded runs |
-| `/api/pipeline/runs/{run_id}` | GET | One run with a window of its stored log (`log_offset`, negative = from the end; `log_limit`) |
+| `/api/pipeline/runs/stats` | GET | Median and p90 duration of successful runs per repo and day/week; `stage` (default `build`), `repo`, `days` (1-365), `bucket` (`day`/`week`) |
+| `/api/pipeline/runs/{run_id}` | GET | One run with a window of its stored log (`log_offset`, negative = from the end; `log_limit`); `run.phases` lists `{name, duration_seconds}` per build step (`[]` for older runs) |
 | `/api/previews` | GET | List branch previews (recorded + unmanaged `pv-` stacks) |
 | `/api/previews/plan?repo_name=&branch=` | GET | Names a preview would get (slug, stack, image tag, host prefix) |
 | `/api/previews?repo_name=&ssh_url=&branch=[&ttl_hours=]` | POST | Build and deploy a branch preview (background action) |

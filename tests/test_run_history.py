@@ -728,3 +728,186 @@ class TestCancelWiring:
         assert kwargs["action_id"] == "qa1"
         # The authenticated user reaches the recorder through the auth middleware.
         assert actor == "testuser"
+
+
+# ---------------------------------------------------------------------------
+# Build phases (##pulsarcd-phase markers from scripts/build-push.sh)
+# ---------------------------------------------------------------------------
+
+class TestPhases:
+    def test_parse_phase_markers_pairs_and_orders(self):
+        lines = [
+            "[INFO] Fetching latest changes from remote...",
+            "##pulsarcd-phase git-checkout start 1000.25",
+            "##pulsarcd-phase git-checkout end 1002.75",
+            "\x1b[0;34m##pulsarcd-phase registry-check start 1003\x1b[0m",
+            "##pulsarcd-phase registry-check end 1004",
+            "#12 DONE 3.4s",
+            "##pulsarcd-phase bake:web start 1004,5",
+            "##pulsarcd-phase bake:web end 1064.5",
+        ]
+        assert run_history.parse_phase_markers(lines) == [
+            {"name": "git-checkout", "duration_seconds": 2.5},
+            {"name": "registry-check", "duration_seconds": 1.0},
+            {"name": "bake:web", "duration_seconds": 60.0},
+        ]
+
+    def test_unclosed_phase_ends_with_the_run_and_is_flagged(self):
+        lines = ["##pulsarcd-phase compose-build start 100", "ERROR: killed"]
+        assert run_history.parse_phase_markers(lines, end_epoch=160.0) == [
+            {"name": "compose-build", "duration_seconds": 60.0, "incomplete": True}]
+        # Without the run's end, the last marker seen bounds it
+        assert run_history.parse_phase_markers(lines)[0]["duration_seconds"] == 0.0
+
+    def test_malformed_and_unmatched_markers_are_ignored(self):
+        lines = [
+            "##pulsarcd-phase has space start 1",
+            "##pulsarcd-phase x start notanumber",
+            "##pulsarcd-phase lonely end 5",
+            "echo ##pulsarcd-phase fake start 1",
+            "##pulsarcd-phase a start 10",
+            "##pulsarcd-phase a start 11",    # already open: ignored
+            "##pulsarcd-phase a end 15",
+            "##pulsarcd-phase a start 20",    # same name again: new entry
+            "##pulsarcd-phase a end 21",
+        ]
+        assert run_history.parse_phase_markers(lines) == [
+            {"name": "a", "duration_seconds": 5.0}, {"name": "a", "duration_seconds": 1.0}]
+
+    def test_clock_going_backwards_never_gives_a_negative_duration(self):
+        lines = ["##pulsarcd-phase a start 10", "##pulsarcd-phase a end 9"]
+        assert run_history.parse_phase_markers(lines)[0]["duration_seconds"] == 0.0
+
+    def test_phases_round_trip_through_a_record(self):
+        phases = [{"name": "bake:web", "duration_seconds": 12.5},
+                  {"name": "push-tags", "duration_seconds": 3.0, "incomplete": True}]
+        row = run_history.run_row({"run_id": "r", "repo": "a", "stage": "build", "phases": phases})
+        assert isinstance(row["phases"], str)
+        # VictoriaLogs gives every field back as a string
+        assert run_history.run_from_row({k: str(v) for k, v in row.items()})["phases"] == phases
+
+    def test_runs_without_phases_stay_readable(self):
+        assert run_history.run_from_row({"run_id": "old"})["phases"] == []
+        assert run_history.run_from_row({"run_id": "x", "phases": "not json"})["phases"] == []
+        assert run_history.run_from_row({"run_id": "x", "phases": '{"a": 1}'})["phases"] == []
+        # An empty list is not written at all
+        assert "phases" not in run_history.run_row({"run_id": "r", "phases": []})
+
+    async def test_finished_build_stores_its_phases(self):
+        rec, fake = await _attached(max_log_lines=100)
+        rec.observe("app", "build", "running", "1.0", action_id="b1")
+        lines = (["##pulsarcd-phase git-checkout start 10", "##pulsarcd-phase git-checkout end 14"]
+                 + [f"#5 step {i}" for i in range(500)]
+                 + ["##pulsarcd-phase bake:web start 20", "##pulsarcd-phase bake:web end 80"])
+        rec.observe("app", "build", "success", "1.0", action_id="b1", log_lines=lines)
+        await rec.drain()
+        running, final = _indexed_docs(fake)
+        assert "phases" not in running
+        assert final["log_truncated"] is True   # the first markers were not stored...
+        assert json.loads(final["phases"]) == [  # ...but the phases still count them
+            {"name": "git-checkout", "duration_seconds": 4.0},
+            {"name": "bake:web", "duration_seconds": 60.0}]
+
+    async def test_interrupted_close_keeps_existing_phases(self):
+        rec = RunHistoryRecorder()
+        fake = FakeStore()
+        fake.client.query = AsyncMock(return_value=[{
+            "run_id": "r1", "repo": "a", "stage": "build", "status": "running",
+            "phases": '[{"name":"bake:web","duration_seconds":5}]'}])
+        await rec.attach(fake, _settings())
+        (closed,) = _indexed_docs(fake)
+        assert closed["status"] == "interrupted"
+        assert json.loads(closed["phases"]) == [{"name": "bake:web", "duration_seconds": 5.0}]
+
+
+class TestDurationStats:
+    def test_percentile(self):
+        assert run_history.percentile([], 0.5) is None
+        assert run_history.percentile([7], 0.9) == 7
+        assert run_history.percentile([1, 2, 3, 4], 0.5) == 2.5
+        assert run_history.percentile(list(range(1, 11)), 0.9) == 9.1
+
+    def test_groups_per_repo_and_day(self):
+        day = 86400 * 1000
+        rows = [
+            {"repo": "b", "started_ms": str(day + 10), "duration_seconds": "60"},
+            {"repo": "a", "started_ms": str(day + 5), "duration_seconds": "10"},
+            {"repo": "a", "started_ms": str(day + 999), "duration_seconds": "30"},
+            {"repo": "a", "started_ms": str(2 * day), "duration_seconds": "100"},
+            {"repo": "a", "started_ms": "", "duration_seconds": "1"},      # skipped
+            {"repo": "a", "started_ms": str(day), "duration_seconds": "nan"},  # skipped
+        ]
+        stats = run_history.duration_stats(rows)
+        assert stats["bucket_seconds"] == 86400
+        a, b = stats["series"]
+        assert a["repo"] == "a" and b["repo"] == "b"
+        assert a["count"] == 3 and a["median"] == 30
+        assert [p["count"] for p in a["points"]] == [2, 1]
+        assert a["points"][0]["bucket"].startswith("1970-01-02")
+        assert a["points"][0]["median"] == 20 and a["points"][0]["p90"] == 28
+        assert b["points"] == [{"bucket": b["points"][0]["bucket"], "count": 1,
+                                "median": 60.0, "p90": 60.0}]
+
+    async def test_recorder_queries_successful_runs_only(self):
+        rec, fake = await _attached()
+        fake.client.query = AsyncMock(return_value=[
+            {"repo": "a", "started_ms": "1000", "duration_seconds": "42"}])
+        stats = await rec.duration_stats(stage="build", repo="a", days=7, bucket="week")
+        (query,) = _queries(fake)
+        assert 'status:="success"' in query or 'status:=success' in query
+        assert 'stage:=' in query and "started_ms:range[" in query
+        assert query.endswith(f"limit {run_history.MAX_STATS_RUNS} | fields repo, started_ms, duration_seconds")
+        assert stats["bucket"] == "week" and stats["days"] == 7 and stats["stage"] == "build"
+        assert stats["series"][0]["median"] == 42 and stats["capped"] is False
+
+
+class TestPhaseEndpoints:
+    @pytest.fixture
+    def stub_recorder(self, monkeypatch):
+        rec = RunHistoryRecorder()
+        rec._client = object()
+        rec.duration_stats = AsyncMock(return_value={"series": [], "bucket_seconds": 86400})
+        rec.get_run = AsyncMock(return_value={
+            "run": {"run_id": "abc", "phases": [{"name": "bake:web", "duration_seconds": 3.0}]},
+            "logs": {"lines": []}})
+        monkeypatch.setattr(run_history, "recorder", rec)
+        return rec
+
+    def test_stats_requires_auth(self, client):
+        assert client.get("/api/pipeline/runs/stats").status_code == 401
+
+    def test_stats_passes_parameters(self, client, auth_headers, stub_recorder):
+        resp = client.get("/api/pipeline/runs/stats?repo=app&days=90&bucket=week",
+                          headers=auth_headers)
+        assert resp.status_code == 200
+        stub_recorder.duration_stats.assert_awaited_with(stage="build", repo="app",
+                                                         days=90, bucket="week")
+
+    @pytest.mark.parametrize("query", ["days=0", "days=9999", "bucket=hour", "stage=prod"])
+    def test_stats_rejects_invalid_parameters(self, client, auth_headers, stub_recorder, query):
+        resp = client.get(f"/api/pipeline/runs/stats?{query}", headers=auth_headers)
+        assert resp.status_code == 422
+
+    def test_stats_failure_is_502(self, client, auth_headers, stub_recorder):
+        stub_recorder.duration_stats.side_effect = RuntimeError("secret detail")
+        resp = client.get("/api/pipeline/runs/stats", headers=auth_headers)
+        assert resp.status_code == 502 and "secret" not in resp.text
+
+    def test_get_run_exposes_phases(self, client, auth_headers, stub_recorder):
+        resp = client.get("/api/pipeline/runs/abc", headers=auth_headers)
+        assert resp.json()["run"]["phases"] == [{"name": "bake:web", "duration_seconds": 3.0}]
+
+    async def test_mcp_get_pipeline_run_exposes_phases(self, stub_recorder):
+        from backend.mcp_server import get_pipeline_run
+        out = json.loads(await get_pipeline_run("abc"))
+        assert out["run"]["phases"][0]["name"] == "bake:web"
+
+    async def test_mcp_get_pipeline_history_exposes_phases(self, monkeypatch):
+        from backend.mcp_server import get_pipeline_history
+        rec, fake = await _attached()
+        fake.client.query = _answer(count=1, runs=[{
+            "run_id": "r1", "status": "success",
+            "phases": '[{"name":"git-checkout","duration_seconds":1.5}]'}])
+        monkeypatch.setattr(run_history, "recorder", rec)
+        out = json.loads(await get_pipeline_history())
+        assert out["runs"][0]["phases"] == [{"name": "git-checkout", "duration_seconds": 1.5}]

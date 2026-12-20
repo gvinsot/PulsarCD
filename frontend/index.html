@@ -1121,6 +1121,7 @@
                                         <input id="rh-q" name="q" type="search" placeholder="Logs, version, commit…" maxlength="512" data-lpignore="true" data-1p-ignore>
                                     </div>
                                     <button type="submit" class="btn btn-sm btn-primary">Apply</button>
+                                    <button type="button" class="btn btn-sm btn-secondary" data-run-history="stats" title="Median and p90 build duration per stack">Build durations</button>
                                 </form>
                                 <div class="run-history-table-wrap">
                                     <table class="logs-table run-history-table">
@@ -1134,11 +1135,25 @@
                                     <button class="btn btn-sm btn-secondary" data-run-history="next">Next</button>
                                 </div>
                             </section>
+                            <section data-rh-pane="stats" class="start-hidden">
+                                <div class="run-history-detail-head">
+                                    <button class="btn btn-sm btn-secondary" data-run-history="back">&larr; Back</button>
+                                    <form class="run-history-stats-form" data-rh-stats-form autocomplete="off">
+                                        <label for="rh-stats-days">Period</label>
+                                        <select id="rh-stats-days" name="days">
+                                            <option value="14">14 days</option><option value="30" selected>30 days</option><option value="90">90 days</option><option value="365">1 year</option>
+                                        </select>
+                                    </form>
+                                </div>
+                                <p class="run-history-note">Successful builds only, grouped per day (per week beyond 90 days). <span class="rh-legend"><svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" class="rh-line-median"/></svg> median <svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" class="rh-line-p90"/></svg> p90</span></p>
+                                <div data-rh-stats class="run-history-stats"></div>
+                            </section>
                             <section data-rh-pane="detail" class="start-hidden">
                                 <div class="run-history-detail-head">
                                     <button class="btn btn-sm btn-secondary" data-run-history="back">&larr; Back</button>
                                     <div data-rh-meta class="run-history-meta"></div>
                                 </div>
+                                <div data-rh-phases class="run-history-phases start-hidden"></div>
                                 <pre data-rh-error class="run-history-error start-hidden"></pre>
                                 <p data-rh-lognote class="run-history-note"></p>
                                 <div data-rh-log class="log-viewer action-log-viewer"></div>

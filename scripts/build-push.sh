@@ -75,6 +75,36 @@ log_error() {
     echo -e "${RED}[ERROR]${NC} $1"
 }
 
+# Timed phase markers, parsed by PulsarCD's run history (backend/run_history.py,
+# parse_phase_markers) to break a build's duration down by step. BuildKit's
+# own progress output carries no timestamps. One line per event:
+#   ##pulsarcd-phase <name> start|end <epoch seconds>
+# Names contain no spaces. Only one phase is open at a time: starting a phase
+# closes the previous one. A phase left open (the script died in it) is
+# closed by the parser at the end of the run.
+PULSARCD_PHASE_OPEN=""
+
+_phase_now() {
+    # Bash 5 gives microseconds without a fork; older shells fall back to date.
+    local now="${EPOCHREALTIME:-}"
+    [ -n "$now" ] || now=$(date +%s)
+    printf '%s' "${now/,/.}"
+}
+
+phase_start() {
+    phase_end
+    PULSARCD_PHASE_OPEN="${1// /_}"
+    echo "##pulsarcd-phase $PULSARCD_PHASE_OPEN start $(_phase_now)"
+}
+
+phase_end() {
+    if [ -n "$PULSARCD_PHASE_OPEN" ]; then
+        echo "##pulsarcd-phase $PULSARCD_PHASE_OPEN end $(_phase_now)"
+        PULSARCD_PHASE_OPEN=""
+    fi
+    return 0
+}
+
 show_usage() {
     echo "Usage: $0 <folder> <version> [branch] [commit]"
     echo ""
@@ -316,6 +346,7 @@ else
 fi
 
 # Fetch latest changes
+phase_start git-checkout
 log_info "Fetching latest changes from remote..."
 git fetch --all --prune
 
@@ -401,6 +432,7 @@ fi
 CURRENT_COMMIT=$(git rev-parse HEAD)
 CURRENT_COMMIT_SHORT=$(git rev-parse --short HEAD)
 log_success "Checked out: $CURRENT_COMMIT_SHORT"
+phase_end
 
 # Restore .env files after git operations
 restore_env_files "$REPO_PATH"
@@ -753,6 +785,7 @@ _create_builder() {
         log_warning "Could not record the builder options in $BUILDER_STATE_DIR"
 }
 
+phase_start builder-setup
 if [ "$NEEDS_BUILDX" = true ]; then
     BUILDER_NAME="pulsarcd-multiarch"
     _prepare_builder_options "$BUILDER_NAME" || exit 1
@@ -838,10 +871,12 @@ if [ "$NEEDS_BUILDX" = true ]; then
 
     log_success "Builder '$BUILDER_NAME' covers: $(echo $WANTED_PLATFORMS | tr '\n' ' ')"
 fi
+phase_end
 
 # ============================================================================
 # Step 4a: Check which images already exist in registry
 # ============================================================================
+phase_start registry-check
 IMAGES_TO_BUILD=""
 IMAGES_SKIPPED=""
 ALL_IMAGES_EXIST=true
@@ -881,6 +916,7 @@ for img in $IMAGES; do
         ALL_IMAGES_EXIST=false
     fi
 done
+phase_end
 
 if [ "$ALL_IMAGES_EXIST" = true ]; then
     log_success "All images already exist in registry for version $FULL_VERSION — nothing to build"
@@ -969,7 +1005,11 @@ for img in $IMAGES_TO_BUILD; do
         log_info "Building multi-arch: $RESOLVED_IMG"
         log_info "  Platforms: $IMG_PLATFORMS"
 
-        if ! (cd "$DEVOPS_PATH" && "${BUILDX_CMD[@]}"); then
+        phase_start "bake:$SVC_NAME"
+        BAKE_STATUS=0
+        (cd "$DEVOPS_PATH" && "${BUILDX_CMD[@]}") || BAKE_STATUS=$?
+        phase_end
+        if [ "$BAKE_STATUS" -ne 0 ]; then
             log_error "Multi-arch build failed for $BASE_IMAGE!"
             # Registry metadata is fetched by buildkitd itself, before any
             # Dockerfile RUN. Show its resolver separately from the host's;
@@ -1025,7 +1065,11 @@ if [ "$BUILD_FAILED" = false ] && [ -n "$SINGLEARCH_IMAGES" ]; then
         log_warning "Could not name every single-arch service, falling back to building the whole compose file"
         BUILD_TARGETS=""
     fi
-    if ! docker compose "${COMPOSE_FILES[@]}" build $BUILD_ARGS $BUILD_TARGETS; then
+    phase_start compose-build
+    COMPOSE_STATUS=0
+    docker compose "${COMPOSE_FILES[@]}" build $BUILD_ARGS $BUILD_TARGETS || COMPOSE_STATUS=$?
+    phase_end
+    if [ "$COMPOSE_STATUS" -ne 0 ]; then
         log_error "Docker compose build failed!"
         BUILD_FAILED=true
     fi
@@ -1048,6 +1092,7 @@ _log_builder_cache_usage
 # ============================================================================
 # Step 5: Tag and push images
 # ============================================================================
+phase_start push-tags
 log_info "Tagging images with version: $FULL_VERSION"
 
 publish_image() {
@@ -1107,6 +1152,7 @@ for img in "${BUILT_IMAGES[@]}"; do
 done
 wait_for_publications "${PUBLISH_PIDS[@]}"
 
+phase_end
 log_success "All images tagged and pushed!"
 
 # ============================================================================
@@ -1117,6 +1163,7 @@ if [ "$PREVIEW_BUILD" = true ]; then
 elif [ "$FULL_VERSION_PROVIDED" = true ]; then
     log_info "Skipping git tagging (exact version $FULL_VERSION provided, tag already exists)"
 else
+    phase_start git-tag
     log_info "Creating git tag: $VERSION_TAG"
 
     # Create annotated tag
@@ -1127,6 +1174,7 @@ else
     git push origin "$VERSION_TAG" || log_warning "Could not push tag (check remote permissions)"
 
     log_success "Git tag created: $VERSION_TAG"
+    phase_end
 fi
 
 # ============================================================================

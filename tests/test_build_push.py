@@ -377,6 +377,32 @@ exit 0
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertNotIn("Build Complete!", result.stdout)
 
+    def test_phase_markers_time_every_step(self):
+        """Each step prints parsable start/end markers the run history turns into phases."""
+        sys.path.insert(0, str(SCRIPT.parents[1]))
+        from backend.run_history import parse_phase_markers
+
+        # A major.minor version gets a patch number, then a git tag.
+        result, _ = self.run_build(no_cache=True, version="1.2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        markers = [line for line in result.stdout.splitlines() if line.startswith("##pulsarcd-phase ")]
+        self.assertTrue(markers)
+        for line in markers:
+            self.assertRegex(line, r"^##pulsarcd-phase \S+ (start|end) \d+(\.\d+)?$")
+        phases = parse_phase_markers(result.stdout.splitlines())
+        self.assertEqual([p["name"] for p in phases], [
+            "git-checkout", "builder-setup", "registry-check", "bake:tts-server",
+            "compose-build", "push-tags", "git-tag"])
+        self.assertFalse(any(p.get("incomplete") for p in phases))
+
+    def test_failed_bake_closes_its_phase(self):
+        result, _ = self.run_build(failure="bake")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        events = [line.split()[1:3] for line in result.stdout.splitlines()
+                  if line.startswith("##pulsarcd-phase ")]
+        self.assertIn(["bake:tts-server", "end"], events)
+        self.assertNotIn(["compose-build", "start"], events)
+
     def test_failed_bake_reports_builder_dns_without_masking_failure(self):
         result, calls = self.run_build(failure="bake")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

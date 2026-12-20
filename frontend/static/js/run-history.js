@@ -4,6 +4,11 @@
  * instead of going through app.js's UI_HANDLERS, and only borrows apiGet()
  * (core/api.js) and escapeHtml() (core/utils.js) at call time. Log content is only ever inserted
  * as text, never as markup.
+ *
+ * Charts (build phases of a run, build duration per stack) are SVG built as
+ * markup with presentation attributes and CSS classes only: the CSP forbids
+ * inline style attributes. The pure renderers are exposed on
+ * globalThis.RunHistoryCharts for the Node tests.
  */
 (function () {
     'use strict';
@@ -34,6 +39,89 @@
         if (m < 60) return `${m}m ${s % 60}s`;
         return `${Math.floor(m / 60)}h ${m % 60}m`;
     }
+
+    // ── Pure renderers (no DOM access) ──
+
+    const esc = (value) => (typeof escapeHtml === 'function'
+        ? escapeHtml(String(value))
+        : String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
+
+    /* One row per build phase: name, a bar proportional to the longest phase,
+     * the duration and its share of the phases' total. */
+    function phasesHtml(phases) {
+        const list = (Array.isArray(phases) ? phases : [])
+            .filter(p => p && typeof p.name === 'string');
+        if (!list.length) return '';
+        const total = list.reduce((sum, p) => sum + (Number(p.duration_seconds) || 0), 0);
+        const longest = Math.max(...list.map(p => Number(p.duration_seconds) || 0), 0.001);
+        const rows = list.map(p => {
+            const seconds = Number(p.duration_seconds) || 0;
+            const width = Math.max(0.5, (seconds / longest) * 100).toFixed(2);
+            const share = total > 0 ? Math.round((seconds / total) * 100) : 0;
+            const cls = p.incomplete ? 'rh-bar rh-bar-incomplete' : 'rh-bar';
+            const note = p.incomplete ? ' (unfinished)' : '';
+            return `<div class="rh-phase-row">
+                <span class="rh-phase-name" title="${esc(p.name)}">${esc(p.name)}</span>
+                <svg class="rh-phase-bar" viewBox="0 0 100 10" preserveAspectRatio="none" role="img" aria-label="${esc(`${p.name}: ${fmtDuration(seconds)}${note}`)}"><rect class="${cls}" x="0" y="0" width="${width}" height="10" rx="2"/></svg>
+                <span class="rh-phase-value">${esc(fmtDuration(seconds))} · ${share}%${esc(note)}</span>
+            </div>`;
+        }).join('');
+        return `<h3>Phases <span class="text-muted">(${esc(fmtDuration(total))} measured)</span></h3>${rows}`;
+    }
+
+    function fmtDay(iso) {
+        const d = new Date(iso);
+        return isNaN(d) ? '' : d.toISOString().slice(0, 10);
+    }
+
+    /* Median (solid) and p90 (dashed) build duration of one stack over time.
+     * x spans [fromMs, toMs] so the charts of every stack line up. */
+    function durationChartSvg(serie, fromMs, toMs) {
+        const W = 340, H = 140, L = 46, R = 8, T = 8, B = 20;
+        const points = (serie && Array.isArray(serie.points) ? serie.points : [])
+            .map(p => ({ ...p, t: Date.parse(p.bucket) }))
+            .filter(p => !isNaN(p.t) && p.median !== null && p.median !== undefined);
+        if (!points.length) return '<p class="text-muted">No successful build in this period.</p>';
+        const lo = Math.min(fromMs ?? points[0].t, points[0].t);
+        const hi = Math.max(toMs ?? points[points.length - 1].t, points[points.length - 1].t, lo + 1);
+        const top = Math.max(...points.map(p => Number(p.p90 ?? p.median) || 0), 1) * 1.1;
+        const x = t => L + ((t - lo) / (hi - lo)) * (W - L - R);
+        const y = v => T + (1 - (Number(v) || 0) / top) * (H - T - B);
+        const path = key => points.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p[key] ?? p.median).toFixed(1)}`).join(' ');
+        const ticks = [0, top / 2, top].map(v => `
+            <line class="rh-grid" x1="${L}" x2="${W - R}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}"/>
+            <text x="${L - 4}" y="${(y(v) + 3).toFixed(1)}" text-anchor="end">${esc(fmtDuration(v))}</text>`).join('');
+        const dots = points.map(p => {
+            const label = `${fmtDay(p.bucket)}: median ${fmtDuration(p.median)}, p90 ${fmtDuration(p.p90)}, ${p.count} build${p.count === 1 ? '' : 's'}`;
+            return `<g><circle class="rh-hit" cx="${x(p.t).toFixed(1)}" cy="${y(p.median).toFixed(1)}" r="10" tabindex="0" aria-label="${esc(label)}"><title>${esc(label)}</title></circle>`
+                + `<circle class="rh-point" cx="${x(p.t).toFixed(1)}" cy="${y(p.median).toFixed(1)}" r="4"/></g>`;
+        }).join('');
+        return `<svg class="rh-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(`${serie.repo}: build duration over time`)}">
+            ${ticks}
+            <text x="${L}" y="${H - 5}">${esc(fmtDay(new Date(lo).toISOString()))}</text>
+            <text x="${W - R}" y="${H - 5}" text-anchor="end">${esc(fmtDay(new Date(hi).toISOString()))}</text>
+            <path class="rh-line-p90" d="${path('p90')}"/>
+            <path class="rh-line-median" d="${path('median')}"/>
+            ${dots}
+        </svg>`;
+    }
+
+    function statsHtml(data, nowMs) {
+        const series = (data && Array.isArray(data.series)) ? data.series : [];
+        if (!series.length) return '<p class="text-muted">No successful build recorded in this period.</p>';
+        const now = nowMs ?? Date.now();
+        const from = now - (Number(data.days) || 30) * 86400000;
+        const cards = series.map(serie => `
+            <div class="rh-stats-card">
+                <h3>${esc(serie.repo)}</h3>
+                <div class="rh-stats-summary">${serie.count} build${serie.count === 1 ? '' : 's'} · median ${esc(fmtDuration(serie.median))} · p90 ${esc(fmtDuration(serie.p90))}</div>
+                ${durationChartSvg(serie, from, now)}
+            </div>`).join('');
+        const note = data.capped ? `<p class="text-muted">Only the ${data.sampled} most recent builds were used.</p>` : '';
+        return cards + note;
+    }
+
+    globalThis.RunHistoryCharts = { phasesHtml, durationChartSvg, statsHtml, fmtDuration };
 
     function statusBadge(status) {
         const known = ['running', 'success', 'failed', 'gate_rejected', 'cancelled', 'interrupted'];
@@ -94,9 +182,25 @@
         q('[data-run-history="next"]').disabled = state.page >= pages;
     }
 
+    function showPane(name) {
+        for (const pane of ['list', 'detail', 'stats']) {
+            show(q(`[data-rh-pane="${pane}"]`), pane === name);
+        }
+    }
+
+    async function loadStats() {
+        showPane('stats');
+        const box = q('[data-rh-stats]');
+        box.innerHTML = '<p class="text-muted">Loading…</p>';
+        const days = Number(q('#rh-stats-days').value) || 30;
+        const data = await apiGet(`/pipeline/runs/stats?${queryString({
+            stage: 'build', repo: state.filters.repo || '', days, bucket: days > 90 ? 'week' : 'day',
+        })}`);
+        box.innerHTML = data ? statsHtml(data) : '<p class="text-muted">Run history is unavailable.</p>';
+    }
+
     async function openRun(runId) {
-        show(q('[data-rh-pane="list"]'), false);
-        show(q('[data-rh-pane="detail"]'), true);
+        showPane('detail');
         const meta = q('[data-rh-meta]');
         const logEl = q('[data-rh-log]');
         const errEl = q('[data-rh-error]');
@@ -116,6 +220,10 @@
             · ${escapeHtml(run.trigger || '')}${run.actor ? ` by ${escapeHtml(run.actor)}` : ''}
             ${run.commit ? ` · commit <span class="mono">${escapeHtml(run.commit)}</span>` : ''}
             ${run.action_id ? ` · action ${escapeHtml(run.action_id)}` : ''}</span>`;
+        const phasesEl = q('[data-rh-phases]');
+        const phases = phasesHtml(run.phases);
+        phasesEl.innerHTML = phases;
+        show(phasesEl, Boolean(phases));
         if (run.error_excerpt) {
             errEl.textContent = run.error_excerpt;
             show(errEl, true);
@@ -139,8 +247,7 @@
     }
 
     function backToList() {
-        show(q('[data-rh-pane="detail"]'), false);
-        show(q('[data-rh-pane="list"]'), true);
+        showPane('list');
     }
 
     async function open() {
@@ -169,6 +276,7 @@
         open,
         close,
         back: backToList,
+        stats: loadStats,
         prev() { if (state.page > 1) { state.page -= 1; loadRuns(); } },
         next() { state.page += 1; loadRuns(); },
     };
@@ -195,7 +303,16 @@
         }
     });
 
+    document.addEventListener('change', (event) => {
+        const target = event.target instanceof Element ? event.target : null;
+        if (target && target.matches('#run-history-modal [data-rh-stats-form] select')) loadStats();
+    });
+
     document.addEventListener('submit', (event) => {
+        if (event.target instanceof HTMLFormElement && event.target.hasAttribute('data-rh-stats-form')) {
+            event.preventDefault();
+            return;
+        }
         const form = event.target;
         if (!(form instanceof HTMLFormElement) || !form.hasAttribute('data-rh-filters')) return;
         event.preventDefault();

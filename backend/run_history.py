@@ -33,9 +33,11 @@ tool that started a run only has to declare itself once.
 import asyncio
 import contextvars
 import itertools
+import json
+import math
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import structlog
@@ -76,6 +78,9 @@ _RUN_FIELDS: Dict[str, str] = {
     "action_id": "str", "status": "str", "timestamp": "str", "started_at": "str",
     "finished_at": "str", "duration_seconds": "float", "error_excerpt": "str",
     "log_line_count": "int", "log_stored_lines": "int", "log_truncated": "bool",
+    # [{name, duration_seconds[, incomplete]}] from the build script's phase
+    # markers, stored as a JSON string. Absent on older runs: read back as [].
+    "phases": "json",
 }
 # Orders the records of one run written within the same instant.
 _SEQ = itertools.count()
@@ -88,6 +93,16 @@ _ERROR_HINT_RE = re.compile(r"(?i)\b(error|failed|failure|fatal|exception|traceb
 # contain "failed" or "error" (test_plan_rollback[...is the one that failed]).
 _PASSING_TEST_RE = re.compile(r"::\S.*\s(PASSED|SKIPPED|XFAIL|XPASS)\b")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# Phase markers printed by scripts/build-push.sh (phase_start / phase_end):
+#   ##pulsarcd-phase <name> start|end <epoch seconds>
+_PHASE_RE = re.compile(
+    r"^##pulsarcd-phase\s+([A-Za-z0-9_.:/@+-]{1,128})\s+(start|end)\s+(\d{1,12}(?:[.,]\d{1,9})?)\s*$")
+MAX_PHASES = 200                 # phases kept per run (a bake per image is bounded)
+
+# Build duration statistics (UI chart).
+MAX_STATS_DAYS = 365
+MAX_STATS_RUNS = 5000            # runs read to compute the statistics
 
 # Credentials a build/deploy script may echo. Run logs are kept for months and
 # are full-text searchable by viewers, so they are masked before being stored.
@@ -201,6 +216,116 @@ def error_excerpt(lines: List[str]) -> str:
     return text
 
 
+def parse_phase_markers(lines: Iterable[str],
+                        end_epoch: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Durations of the build phases announced by ``##pulsarcd-phase`` markers.
+
+    Returns ``[{"name", "duration_seconds"}]`` in start order. A phase that
+    starts again (the same image baked twice) yields one entry per pair. A
+    phase never closed - the script died or was cancelled inside it - ends at
+    ``end_epoch`` (the run's end) and is flagged ``"incomplete": True``; without
+    ``end_epoch`` it ends at the last marker seen. Malformed lines are ignored.
+    """
+    phases: List[Dict[str, Any]] = []
+    open_phases: Dict[str, Tuple[int, float]] = {}   # name -> (index, start)
+    last_seen: Optional[float] = None
+    for raw in lines:
+        line = strip_ansi(str(raw)).strip()
+        if not line.startswith("##pulsarcd-phase"):
+            continue
+        match = _PHASE_RE.match(line)
+        if not match:
+            continue
+        name, event, stamp = match.group(1), match.group(2), float(match.group(3).replace(",", "."))
+        last_seen = stamp if last_seen is None else max(last_seen, stamp)
+        if event == "start":
+            if name in open_phases or len(phases) >= MAX_PHASES:
+                continue
+            open_phases[name] = (len(phases), stamp)
+            phases.append({"name": name, "duration_seconds": None})
+        elif name in open_phases:
+            index, started = open_phases.pop(name)
+            phases[index]["duration_seconds"] = round(max(0.0, stamp - started), 3)
+    for name, (index, started) in open_phases.items():
+        end = end_epoch if end_epoch is not None else last_seen
+        phases[index]["duration_seconds"] = round(max(0.0, (end or started) - started), 3)
+        phases[index]["incomplete"] = True
+    return phases
+
+
+def percentile(values: List[float], fraction: float) -> Optional[float]:
+    """Linear-interpolated percentile of ``values`` (``fraction`` in [0, 1])."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * min(1.0, max(0.0, fraction))
+    low, high = math.floor(position), math.ceil(position)
+    value = ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+    return round(value, 3)
+
+
+def duration_stats(rows: Iterable[Dict[str, Any]], bucket_seconds: int = 86400) -> Dict[str, Any]:
+    """Median / p90 duration per repo and time bucket (pure, unit-tested).
+
+    ``rows`` carry ``repo``, ``started_ms`` and ``duration_seconds``; rows
+    missing one are skipped. Buckets are aligned on UTC epoch multiples of
+    ``bucket_seconds`` and returned oldest first, as ISO dates.
+    """
+    bucket_ms = max(1, int(bucket_seconds)) * 1000
+    grouped: Dict[str, Dict[int, List[float]]] = {}
+    for row in rows:
+        repo = row.get("repo")
+        started = row.get("started_ms")
+        duration = row.get("duration_seconds")
+        if not repo or started in (None, "") or duration in (None, ""):
+            continue
+        try:
+            started_ms = int(float(started))
+            seconds = float(duration)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(seconds) or seconds < 0:
+            continue
+        grouped.setdefault(repo, {}).setdefault(started_ms - started_ms % bucket_ms, []).append(seconds)
+    series = []
+    for repo in sorted(grouped):
+        points = []
+        for start in sorted(grouped[repo]):
+            values = grouped[repo][start]
+            points.append({
+                "bucket": datetime.fromtimestamp(start / 1000, tz=timezone.utc).isoformat(),
+                "count": len(values),
+                "median": percentile(values, 0.5),
+                "p90": percentile(values, 0.9),
+            })
+        every = [v for values in grouped[repo].values() for v in values]
+        series.append({"repo": repo, "count": len(every), "median": percentile(every, 0.5),
+                       "p90": percentile(every, 0.9), "points": points})
+    return {"bucket_seconds": bucket_ms // 1000, "series": series}
+
+
+def _load_phases(value: Any) -> List[Dict[str, Any]]:
+    """Phases read back from a record: a JSON list, [] when absent or broken."""
+    if isinstance(value, list):
+        data = value
+    else:
+        try:
+            data = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(data, list):
+        return []
+    out = []
+    for item in data:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            phase: Dict[str, Any] = {"name": item["name"],
+                                     "duration_seconds": num(item.get("duration_seconds"))}
+            if item.get("incomplete"):
+                phase["incomplete"] = True
+            out.append(phase)
+    return out
+
+
 def chunk_lines(lines: List[str], size: int, first_line: int = 0) -> List[Tuple[int, List[str]]]:
     """Split ``lines`` into ``(line_start, chunk)`` pairs of at most ``size`` lines."""
     size = max(1, int(size))
@@ -282,7 +407,9 @@ def run_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
     run: Dict[str, Any] = {}
     for name, kind in _RUN_FIELDS.items():
         value = row.get(name)
-        if value is None or value == "":
+        if kind == "json":
+            run[name] = _load_phases(value) if value not in (None, "") else []
+        elif value is None or value == "":
             run[name] = False if kind == "bool" else (0 if kind == "int" else None)
         elif kind == "float":
             run[name] = num(value)
@@ -299,6 +426,12 @@ def run_row(doc: Dict[str, Any]) -> Dict[str, Any]:
     """The record appended for one state of a run."""
     started = _parse_time(doc.get("started_at"))
     row = {key: value for key, value in doc.items() if key in _RUN_FIELDS and value is not None}
+    for key, kind in _RUN_FIELDS.items():
+        if kind == "json" and key in row:
+            if row[key]:
+                row[key] = json.dumps(row[key], separators=(",", ":"))
+            else:
+                del row[key]
     row.update({
         "_time": _now().strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "_msg": " ".join(str(doc.get(k) or "") for k in ("repo", "stage", "status", "version")).strip(),
@@ -485,6 +618,7 @@ class RunHistoryRecorder:
             "log_line_count": 0,
             "log_stored_lines": 0,
             "log_truncated": False,
+            "phases": [],
         }
         self._open[key] = _OpenRun(doc)
         if persist:
@@ -512,6 +646,9 @@ class RunHistoryRecorder:
         stored = lines[-self.max_log_lines:]
         doc["log_stored_lines"] = len(stored)
         doc["log_truncated"] = len(stored) < len(lines)
+        # Parsed from the whole log, before truncation: the markers of the
+        # first steps are in the lines a very long build does not store.
+        doc["phases"] = parse_phase_markers(lines, end_epoch=finished.timestamp())
         if status in ("failed", "cancelled", "interrupted"):
             doc["error_excerpt"] = error_excerpt(lines) or None
 
@@ -713,6 +850,27 @@ class RunHistoryRecorder:
                 "truncated": bool(run.get("log_truncated")),
             },
         }
+
+    async def duration_stats(self, stage: str = "build", repo: Optional[str] = None,
+                             days: int = 30, bucket: str = "day") -> Dict[str, Any]:
+        """Median and p90 duration of the successful runs per repo over time.
+
+        Only successful runs count: a failure stopping after ten seconds, or
+        a cancellation, says nothing about how long a build takes.
+        """
+        self._require()
+        days = _clamp(days, 1, MAX_STATS_DAYS, 30)
+        bucket_seconds = 7 * 86400 if bucket == "week" else 86400
+        since = _now() - timedelta(days=days)
+        query = build_runs_query(repo=repo, stage=stage, status="success", since=since)
+        rows = await self._client.query(
+            f"{query} | sort by (started_ms desc) limit {MAX_STATS_RUNS} "
+            "| fields repo, started_ms, duration_seconds")
+        stats = duration_stats(rows, bucket_seconds)
+        stats.update({"stage": normalize_stage(stage) or stage, "days": days,
+                      "bucket": "week" if bucket_seconds > 86400 else "day",
+                      "sampled": len(rows), "capped": len(rows) >= MAX_STATS_RUNS})
+        return stats
 
     async def search_logs(self, q: str, repo: Optional[str] = None,
                           stage: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
