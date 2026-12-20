@@ -634,6 +634,10 @@ self-test record) are the admin diagnostics.
 | `PULSARCD_GITHUB__AUTO_ROLLBACK` | Redeploy the last good version when a deploy fails post-deploy verification | `true` |
 | `PULSARCD_GITHUB__WEBHOOK_SECRET` | Secret of the push webhook (see "Instant builds on push"). Unset disables `POST /api/webhooks/github` (404) | - |
 | `PULSARCD_GITHUB__WEBHOOK_POLL_INTERVAL` | Auto-build poll interval in seconds once the webhook secret is set (never below the 10 s default) | `120` |
+| `PULSARCD_GITHUB__BUILDKIT_GC_KEEP_STORAGE` | Cache kept by the GC of the multi-arch builder `pulsarcd-multiarch` (e.g. `150GB`, `500GiB`). Passed to `build-push.sh` as `BUILDKIT_GC_KEEP_STORAGE`, which generates a `buildkitd.toml` for `--buildkitd-config` (see "BuildKit builder options") | unset: BuildKit default (10% of the disk) |
+| `PULSARCD_GITHUB__BUILDKIT_CONFIG` | Path, on the build host, of a complete `buildkitd.toml` used instead of the generated one (`BUILDKIT_CONFIG`) | - |
+| `PULSARCD_GITHUB__BUILDKIT_NETWORK_HOST` | Create the builder with `--driver-opt network=host` (`BUILDKIT_NETWORK_HOST`) | `false` |
+| `PULSARCD_GITHUB__BUILDKIT_RECREATE_BUILDER` | Consent to remove and recreate a builder created with other options (`BUILDKIT_RECREATE_BUILDER`). Its cache and appended nodes are lost | `false` |
 
 When the scripts in `scripts/` are run by hand, set `REGISTRY` in the
 environment to target another registry
@@ -1297,6 +1301,84 @@ Use the node name reported by `buildx inspect` (container names are
 preserves the builder's cache and other nodes; do not remove the builder or
 change the application's Dockerfile to address a resolver failure. If the
 failure persists, investigate DNS configuration on that Docker host.
+
+### BuildKit builder options: cache eviction and slow downloads
+
+Two symptoms come from the build engines rather than from the application:
+
+- **Cache evicted between two close builds**: the next build restarts from the
+  first Dockerfile steps. PulsarCD never prunes; BuildKit's garbage collector
+  does, once its cache exceeds its default limit (about 10% of the disk), which
+  a few multi-gigabyte images reach quickly.
+- **Very slow downloads in multi-arch builds only** (hundreds of kB/s while the
+  host engine downloads the same packages at full speed): the
+  `docker-container` builder runs on a bridge network whose DNS or MTU can
+  differ from the host's.
+
+Every build ends with one line per builder used, from `docker buildx du`:
+
+```
+[INFO] Build cache [default]: Shared: 1.5GB;Private: 20GB;Reclaimable: 21.5GB;Total: 21.5GB
+[INFO] Build cache [pulsarcd-multiarch]: ...
+```
+
+A total that drops between two runs is an eviction.
+
+**Multi-arch builder (`pulsarcd-multiarch`)**. `build-push.sh` creates it with
+the options set in `settings.github` (environment variables above):
+
+```bash
+docker buildx create --name pulsarcd-multiarch --driver docker-container \
+  --buildkitd-config <generated or BUILDKIT_CONFIG> --driver-opt network=host --use
+```
+
+With `BUILDKIT_GC_KEEP_STORAGE=150GB` the generated `buildkitd.toml` is:
+
+```toml
+[worker.oci]
+  gc = true
+  gckeepstorage = "150GB"
+
+  [[worker.oci.gcpolicy]]
+    filters = ["type==source.local", "type==exec.cachemount", "type==source.git.checkout"]
+    keepDuration = "48h"
+
+  [[worker.oci.gcpolicy]]
+    all = true
+    keepBytes = "150GB"
+```
+
+Options only apply when the builder is created. The script records them in
+`~/.docker/buildx/pulsarcd/pulsarcd-multiarch.options` on the build host; a
+builder created earlier, or with other options, is reported in the build log
+(`created with other options than requested`) and kept as is. To apply the new
+options, remove it once no build is running (`docker buildx rm
+pulsarcd-multiarch`), or set `PULSARCD_GITHUB__BUILDKIT_RECREATE_BUILDER=true`
+for one build. Both drop its cache and the nodes added with
+`docker buildx create --append`, which must be appended again.
+
+**Host engine (single-arch builds, `default` builder)**. Its GC is configured
+in `/etc/docker/daemon.json` on each build host. Recommended for hosts building
+heavy images (adapt the sizes to the disk, leaving room for images and
+containers):
+
+```json
+{
+  "builder": {
+    "gc": {
+      "enabled": true,
+      "defaultKeepStorage": "150GB",
+      "policy": [
+        { "keepStorage": "20GB", "filter": ["unused-for=168h"] },
+        { "keepStorage": "150GB", "all": true }
+      ]
+    }
+  }
+}
+```
+
+Then `sudo systemctl restart docker` (running containers restart unless
+live-restore is enabled). Check with `docker buildx du` after a few builds.
 
 ### SSH Mode Issues (Legacy)
 

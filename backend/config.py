@@ -225,6 +225,18 @@ class GitHubConfig(BaseModel):
     # Auto-build poll interval (seconds) once the webhook is configured: the
     # poller then only catches deliveries GitHub failed to make.
     webhook_poll_interval: int = 120
+    # Creation options of the multi-arch BuildKit builder (pulsarcd-multiarch),
+    # exported to scripts/build-push.sh. They apply when the builder is created;
+    # an existing builder with other options is reported, and only recreated
+    # when buildkit_recreate_builder is set (its cache is lost).
+    # Cache kept by the builder's GC, e.g. "150GB" (BuildKit default: 10% of disk).
+    buildkit_gc_keep_storage: Optional[str] = None
+    # Path of a complete buildkitd.toml on the build host (overrides the above).
+    buildkit_config: Optional[str] = None
+    # Run buildkitd on the host network (--driver-opt network=host).
+    buildkit_network_host: bool = False
+    # Consent to remove and recreate a builder created with other options.
+    buildkit_recreate_builder: bool = False
 
 
 class AuthConfig(BaseModel):

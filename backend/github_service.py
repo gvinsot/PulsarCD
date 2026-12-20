@@ -15,6 +15,7 @@ import aiohttp
 import structlog
 
 from .config import GitHubConfig
+from .buildkit_options import buildkit_env_prefix
 from .registry import normalize_registry_host, registry_env_prefix
 
 logger = structlog.get_logger()
@@ -1517,7 +1518,7 @@ class StackDeployer:
             # Architectures are declared in the compose file itself — x-platforms
             # per service, x-build-platforms for the whole file — so there is
             # nothing to pass here. An env var on top could only contradict it.
-            build_cmd = f"cd {_shell_quote_path(scripts_path)} && {registry_env_prefix(self.config.registry_url)}bash build-push.sh {_shell_quote_path(repo_path)} {shlex.quote(version)}"
+            build_cmd = f"cd {_shell_quote_path(scripts_path)} && {registry_env_prefix(self.config.registry_url)}{buildkit_env_prefix(self.config)}bash build-push.sh {_shell_quote_path(repo_path)} {shlex.quote(version)}"
             if checkout_ref:
                 build_cmd += f" {shlex.quote(checkout_ref)}"
                 if commit:

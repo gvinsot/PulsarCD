@@ -24,7 +24,7 @@ BASH = str(GIT_BASH) if GIT_BASH.exists() else shutil.which("bash")
 class BuildPushTests(unittest.TestCase):
     def run_build(self, *, existing="", failure="", platforms="", no_cache=False, tag_status=2,
                   registry=None, version="1.2.3", extra_env=None, secrets_copy=None, build_env=None,
-                  compose=None):
+                  compose=None, no_builder=False, recorded_options=None, artifacts=None):
         self.assertTrue(SCRIPT.is_file(), f"Build script missing from test environment: {SCRIPT}")
         with tempfile.TemporaryDirectory(prefix="build push ") as directory:
             root = Path(directory)
@@ -68,6 +68,20 @@ exit 0
 printf -v args '%s\t' "$@"
 printf '%s\n' "$args" >> "$DOCKER_LOG"
 case "$*" in
+  "buildx inspect pulsarcd-multiarch")
+    [ -z "$NO_BUILDER" ] || [ -f "$DOCKER_LOG.created" ] || exit 1
+    printf '%s\\n' 'Name: pulsarcd-multiarch' 'Nodes:' \\
+      'Name: pulsarcd-multiarch0' 'Platforms: linux/amd64, linux/arm64*' ;;
+  "buildx create "*)
+    touch "$DOCKER_LOG.created"
+    prev=""
+    for arg in "$@"; do
+      [ "$prev" = "--buildkitd-config" ] && cp "$arg" "$DOCKER_LOG.toml"
+      prev="$arg"
+    done ;;
+  "buildx du --builder "*)
+    printf '%s\\n' 'ID  RECLAIMABLE SIZE LAST ACCESSED' 'abc true 1GB' \\
+      'Shared:\t\t1.5GB' 'Private:\t\t20GB' 'Reclaimable:\t21.5GB' 'Total:\t\t21.5GB' ;;
   "buildx inspect"*)
     printf '%s\\n' 'Name: pulsarcd-multiarch' 'Nodes:' \\
       'Name: pulsarcd-multiarch0' 'Platforms: linux/amd64, linux/arm64*' ;;
@@ -122,6 +136,14 @@ exit 0
                        SECRETS_COPY=secrets_copy or "")
             for name in [n for n in env if n.startswith("BUILD_SECRET_")]:
                 env.pop(name)
+            state_dir = root / "builder state"
+            if recorded_options is not None:
+                state_dir.mkdir()
+                (state_dir / "pulsarcd-multiarch.options").write_text(recorded_options + "\n")
+            env.update(NO_BUILDER="1" if no_builder else "",
+                       PULSARCD_BUILDER_STATE_DIR=state_dir.as_posix())
+            for name in [n for n in env if n.startswith("BUILDKIT_")]:
+                env.pop(name)
             env.update(extra_env or {})
             # The registry comes from the environment (PulsarCD exports it);
             # without it the script must keep its historical default.
@@ -137,6 +159,11 @@ exit 0
                 env=env, capture_output=True, text=True, timeout=30,
             )
             calls = [line.rstrip("\t").split("\t") for line in log.read_text().splitlines()] if log.exists() else []
+            if artifacts is not None:
+                toml = Path(str(log) + ".toml")
+                artifacts["toml"] = toml.read_text() if toml.exists() else None
+                options = state_dir / "pulsarcd-multiarch.options"
+                artifacts["options"] = options.read_text().strip() if options.exists() else None
             return result, calls
 
     def test_build_secrets_reach_every_build_through_a_build_only_override(self):
@@ -382,6 +409,93 @@ exit 0
                 result, calls = self.run_build(version=version)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertFalse(any(c[:2] == ["buildx", "bake"] for c in calls))
+
+
+    # ── BuildKit builder creation options ──
+
+    def _create(self, calls):
+        creates = [c for c in calls if c[:2] == ["buildx", "create"]]
+        return creates
+
+    def test_new_builder_defaults_to_plain_docker_container(self):
+        artifacts = {}
+        result, calls = self.run_build(no_builder=True, artifacts=artifacts)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        create, = self._create(calls)
+        self.assertEqual(create, ["buildx", "create", "--name", "pulsarcd-multiarch",
+                                  "--driver", "docker-container", "--use"])
+        self.assertEqual(artifacts["options"], "config=none network=bridge")
+
+    def test_new_builder_gets_gc_config_and_host_network(self):
+        artifacts = {}
+        result, calls = self.run_build(no_builder=True, artifacts=artifacts, extra_env={
+            "BUILDKIT_GC_KEEP_STORAGE": "150GB", "BUILDKIT_NETWORK_HOST": "true"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        create, = self._create(calls)
+        self.assertEqual(create[:6], ["buildx", "create", "--name", "pulsarcd-multiarch",
+                                      "--driver", "docker-container"])
+        self.assertEqual(create[6], "--buildkitd-config")
+        self.assertEqual(create[8:], ["--driver-opt", "network=host", "--use"])
+        config = artifacts["toml"]
+        self.assertIn('gckeepstorage = "150GB"', config)
+        self.assertIn("[[worker.oci.gcpolicy]]", config)
+        self.assertIn('keepBytes = "150GB"', config)
+        self.assertFalse(Path(create[7]).exists(), "generated config must be removed")
+        self.assertEqual(artifacts["options"], "config=gc:150GB network=host")
+
+    def test_explicit_buildkitd_config_file_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "buildkitd.toml"
+            config.write_text("[worker.oci]\n  gc = true\n")
+            result, calls = self.run_build(no_builder=True, extra_env={
+                "BUILDKIT_CONFIG": config.as_posix(), "BUILDKIT_GC_KEEP_STORAGE": "150GB"})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            create, = self._create(calls)
+            self.assertEqual(create[6:], ["--buildkitd-config", config.as_posix(), "--use"])
+
+    def test_invalid_keep_storage_is_refused_before_building(self):
+        result, calls = self.run_build(no_builder=True, extra_env={"BUILDKIT_GC_KEEP_STORAGE": "lots; rm"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Invalid BUILDKIT_GC_KEEP_STORAGE", result.stdout + result.stderr)
+        self.assertFalse(self._create(calls))
+        self.assertFalse(any(c[:2] == ["buildx", "bake"] for c in calls))
+
+    def test_existing_builder_with_old_options_is_reported_not_recreated(self):
+        result, calls = self.run_build(extra_env={"BUILDKIT_NETWORK_HOST": "true"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("created with other options", result.stdout)
+        self.assertIn("current:   config=none network=bridge", result.stdout)
+        self.assertIn("requested: config=none network=host", result.stdout)
+        self.assertFalse(self._create(calls))
+        self.assertFalse(any(c[:2] == ["buildx", "rm"] for c in calls))
+        self.assertIn(["buildx", "use", "pulsarcd-multiarch"], calls)
+
+    def test_existing_builder_with_matching_options_is_silent(self):
+        result, calls = self.run_build(recorded_options="config=gc:150GB network=bridge",
+                                       extra_env={"BUILDKIT_GC_KEEP_STORAGE": "150GB"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("other options", result.stdout)
+        self.assertFalse(self._create(calls))
+
+    def test_consent_recreates_builder_with_new_options(self):
+        artifacts = {}
+        result, calls = self.run_build(artifacts=artifacts, extra_env={
+            "BUILDKIT_NETWORK_HOST": "true", "BUILDKIT_RECREATE_BUILDER": "true"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rm_index = calls.index(["buildx", "rm", "pulsarcd-multiarch"])
+        create, = self._create(calls)
+        self.assertGreater(calls.index(create), rm_index)
+        self.assertIn("network=host", create)
+        self.assertEqual(artifacts["options"], "config=none network=host")
+
+    def test_build_logs_cache_usage_per_builder(self):
+        for failure in ("", "bake"):
+            with self.subTest(failure=failure):
+                result, calls = self.run_build(failure=failure)
+                self.assertIn(["buildx", "du", "--builder", "default"], calls)
+                self.assertIn(["buildx", "du", "--builder", "pulsarcd-multiarch"], calls)
+                self.assertIn("Build cache [pulsarcd-multiarch]: Shared: 1.5GB;Private: 20GB;"
+                              "Reclaimable: 21.5GB;Total: 21.5GB", result.stdout)
 
 
 if __name__ == "__main__":
