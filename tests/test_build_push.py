@@ -23,7 +23,8 @@ BASH = str(GIT_BASH) if GIT_BASH.exists() else shutil.which("bash")
 @unittest.skipUnless(BASH, "Bash is required")
 class BuildPushTests(unittest.TestCase):
     def run_build(self, *, existing="", failure="", platforms="", no_cache=False, tag_status=2,
-                  registry=None, version="1.2.3", extra_env=None, secrets_copy=None, build_env=None):
+                  registry=None, version="1.2.3", extra_env=None, secrets_copy=None, build_env=None,
+                  compose=None):
         self.assertTrue(SCRIPT.is_file(), f"Build script missing from test environment: {SCRIPT}")
         with tempfile.TemporaryDirectory(prefix="build push ") as directory:
             root = Path(directory)
@@ -32,7 +33,7 @@ class BuildPushTests(unittest.TestCase):
             (repo / "devops").mkdir()
             if build_env is not None:
                 (repo / "devops" / ".env.build").write_bytes(build_env.encode())
-            (repo / "devops" / "docker-compose.swarm.yml").write_text('''services:
+            (repo / "devops" / "docker-compose.swarm.yml").write_text(compose or '''services:
   stt-server:
     image: ${REGISTRY}/speech:rocm
     build:
@@ -46,7 +47,7 @@ class BuildPushTests(unittest.TestCase):
         BASE_IMAGE: cuda-base
         TORCH_INDEX_URL: ""
   web:
-    image: ${REGISTRY}/web:latest
+    image: ${REGISTRY}/web:${WEB_TAG}
     build:
       context: ../web
 ''')
@@ -63,8 +64,9 @@ exit 0
 ''', newline="\n")
             docker = bin_dir / "docker"
             docker.write_text('''#!/bin/bash
-printf '%s\t' "$@" >> "$DOCKER_LOG"
-printf '\n' >> "$DOCKER_LOG"
+# Append the entire invocation at once, even when publishers run concurrently.
+printf -v args '%s\t' "$@"
+printf '%s\n' "$args" >> "$DOCKER_LOG"
 case "$*" in
   "buildx inspect"*)
     printf '%s\\n' 'Name: pulsarcd-multiarch' 'Nodes:' \\
@@ -82,7 +84,12 @@ case "$*" in
       exit 1
     fi
     [ "$FAIL_COMMAND" != bake ]; exit $? ;;
-  "buildx imagetools create "*) [ "$FAIL_COMMAND" != tag ]; exit $? ;;
+  "buildx imagetools create "*)
+    if [ "$FAIL_COMMAND" = tag ] && [[ "$5" = */speech:rocm-1.2.3 ]]; then exit 1; fi
+    if [ "$TRACE_ALIASES" = 1 ]; then
+      sleep 0.1
+      printf 'alias-done\t%s\n' "$5" >> "$DOCKER_LOG"
+    fi ;;
   "push "*) [ "$FAIL_COMMAND" != push ]; exit $? ;;
   "compose "*)
     # compose -f COMPOSE -f OVERRIDE build ...: keep the build-secrets override.
@@ -110,7 +117,7 @@ exit 0
             env = os.environ.copy()
             env.update(DOCKER_LOG=log.as_posix(), EXISTING_IMAGE=existing,
                        FAIL_COMMAND=failure, BUILD_PLATFORMS=platforms,
-                       STUB_TAG_STATUS=str(tag_status),
+                       STUB_TAG_STATUS=str(tag_status), WEB_TAG="latest", TRACE_ALIASES="",
                        REAL_PYTHON=Path(sys.executable).as_posix(),
                        SECRETS_COPY=secrets_copy or "")
             for name in [n for n in env if n.startswith("BUILD_SECRET_")]:
@@ -218,15 +225,58 @@ exit 0
         self.assertTrue(bake[bake.index("-f") + 1].endswith("devops/docker-compose.swarm.yml"))
         compose, = [c for c in calls if c[0] == "compose"]
         self.assertEqual(compose[-2:], ["stt-server", "web"])
+
+    def test_release_publishes_each_tag_once_from_the_pushed_image(self):
+        result, calls = self.run_build()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rocm = "registry.methodinfo.fr/speech:rocm"
+        arm = "registry.methodinfo.fr/speech:cuda-arm64"
+        web = "registry.methodinfo.fr/web:latest"
+        self.assertFalse(any(c[0] == "tag" for c in calls))
+        self.assertCountEqual([c[1] for c in calls if c[0] == "push"], [rocm, web])
         aliases = [c for c in calls if c[:3] == ["buildx", "imagetools", "create"]]
-        self.assertTrue(aliases)
+        self.assertCountEqual(aliases, [
+            ["buildx", "imagetools", "create", "-t", prefix + version, source]
+            for source, prefix in ((rocm, rocm + "-"), (arm, arm + "-"), (web, "registry.methodinfo.fr/web:"))
+            for version in ("1.2.3", "abc123")
+        ])
         for alias in aliases:
-            self.assertEqual(alias[-1], "registry.methodinfo.fr/speech:cuda-arm64")
-            self.assertIn("speech:cuda-arm64-", alias[4])
-        self.assertIn(["tag", "registry.methodinfo.fr/speech:rocm",
-                       "registry.methodinfo.fr/speech:rocm-1.2.3"], calls)
-        self.assertIn(["tag", "registry.methodinfo.fr/web:latest",
-                       "registry.methodinfo.fr/web:1.2.3"], calls)
+            if alias[-1] != arm:
+                self.assertLess(calls.index(["push", alias[-1]]), calls.index(alias))
+
+    def test_compose_tag_matching_release_or_commit_is_not_republished(self):
+        for web_tag, version, expected in (("1.2.3", "1.2.3", ["abc123"]),
+                                           ("abc123", "1.2", ["1.2.1", "1.2"])):
+            with self.subTest(web_tag=web_tag):
+                result, calls = self.run_build(extra_env={"WEB_TAG": web_tag}, version=version)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                web = "registry.methodinfo.fr/web:"
+                self.assertEqual(calls.count(["push", web + web_tag]), 1)
+                self.assertCountEqual(
+                    [c[4] for c in calls if c[:3] == ["buildx", "imagetools", "create"] and c[-1] == web + web_tag],
+                    [web + tag for tag in expected],
+                )
+
+    def test_alias_creation_overlaps_across_images_with_bounded_concurrency(self):
+        # Two services share the first image, which must still be published once.
+        compose = "services:\n" + "".join(
+            f"  service{i}:\n    image: registry.example.com/app{i % 13}:latest\n    build: ..\n"
+            for i in range(14)
+        )
+        result, calls = self.run_build(compose=compose, extra_env={"TRACE_ALIASES": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertCountEqual([c[1] for c in calls if c[0] == "push"],
+                              [f"registry.example.com/app{i}:latest" for i in range(13)])
+        active = peak = 0
+        for call in calls:
+            if call[:3] == ["buildx", "imagetools", "create"]:
+                active += 1
+                peak = max(peak, active)
+            elif call[0] == "alias-done":
+                active -= 1
+        self.assertEqual(active, 0)
+        self.assertGreater(peak, 1)
+        self.assertLessEqual(peak, 4)
 
     def test_registry_from_environment_replaces_default(self):
         result, calls = self.run_build(registry="https://registry.example.com:5000/")
@@ -234,8 +284,8 @@ exit 0
         self.assertIn("Registry: registry.example.com:5000", result.stdout)
         bake, = [c for c in calls if c[:2] == ["buildx", "bake"]]
         self.assertIn("tts-server.tags=registry.example.com:5000/speech:cuda-arm64", bake)
-        self.assertIn(["tag", "registry.example.com:5000/web:latest",
-                       "registry.example.com:5000/web:1.2.3"], calls)
+        self.assertIn(["buildx", "imagetools", "create", "-t", "registry.example.com:5000/web:1.2.3",
+                       "registry.example.com:5000/web:latest"], calls)
         self.assertFalse(any("registry.methodinfo.fr" in arg for c in calls for arg in c))
 
     def test_existing_rocm_release_does_not_skip_arm(self):

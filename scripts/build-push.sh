@@ -496,7 +496,8 @@ if [ -n "$BUILD_ENV_FILE" ] || env | grep -q '^BUILD_SECRET_'; then
 fi
 
 log_info "Reading images from compose file..."
-IMAGES=$(get_images_from_compose "$COMPOSE_PATH")
+# Several services can share the same resolved image. Build and publish it once.
+IMAGES=$(get_images_from_compose "$COMPOSE_PATH" | awk '!seen[$0]++')
 
 if [ -z "$IMAGES" ]; then
     log_error "No services with 'build:' section found in $COMPOSE_FILE"
@@ -807,11 +808,13 @@ SINGLEARCH_SERVICES=""
 SINGLEARCH_NAMED=true
 
 BUILD_FAILED=false
+BUILT_IMAGES=()
 for img in $IMAGES_TO_BUILD; do
     RESOLVED_IMG=$(echo "$img" | envsubst 2>/dev/null || echo "$img")
     if [[ "$RESOLVED_IMG" =~ \$\{ ]]; then
         RESOLVED_IMG=$(echo "$RESOLVED_IMG" | sed -E 's/\$\{([^:}]+):-([^}]+)\}/\2/g' | sed -E 's/\$\{([^}]+)\}/\1/g')
     fi
+    BUILT_IMAGES+=("$RESOLVED_IMG")
     BASE_IMAGE="${RESOLVED_IMG%:*}"
 
     # Determine platforms for this image: per-service > global > single-arch
@@ -928,48 +931,62 @@ log_success "All images built successfully!"
 # ============================================================================
 log_info "Tagging images with version: $FULL_VERSION"
 
-for img in $IMAGES_TO_BUILD; do
-    RESOLVED_IMG=$(echo "$img" | envsubst 2>/dev/null || echo "$img")
-    if [[ "$RESOLVED_IMG" =~ \$\{ ]]; then
-        RESOLVED_IMG=$(echo "$RESOLVED_IMG" | sed -E 's/\$\{([^:}]+):-([^}]+)\}/\2/g' | sed -E 's/\$\{([^}]+)\}/\1/g')
-    fi
-    BASE_IMAGE="${RESOLVED_IMG%:*}"
-    # Resolved key: the map is built from the compose file read through
-    # envsubst, so it is keyed by "registry.../name:tag", never by the raw
-    # "${REGISTRY}/name:tag" this loop iterates over. Looking it up unresolved
-    # always missed, and every image silently fell back to the global list.
-    IMG_PLATFORMS="${IMAGE_PLATFORMS[$RESOLVED_IMG]:-$BUILD_PLATFORMS}"
-
-    if [ "$PREVIEW_BUILD" = true ]; then
-        # Preview: one tag, and the compose tag is never pushed. Multi-arch
-        # images were already pushed under the preview tag by bake.
-        if [ -z "$IMG_PLATFORMS" ]; then
-            TARGET_TAG=$(image_version_tag "$RESOLVED_IMG" "$FULL_VERSION")
-            docker tag "$RESOLVED_IMG" "$TARGET_TAG"
-            docker push "$TARGET_TAG"
-            log_success "Published: $TARGET_TAG"
+publish_image() {
+    local image="$1" primary="$2" alias
+    shift 2
+    # Bake already pushed the primary tag. Compose built a local image only.
+    if [ -z "${IMAGE_PLATFORMS[$image]:-$BUILD_PLATFORMS}" ]; then
+        if [ "$image" != "$primary" ]; then
+            docker tag "$image" "$primary"
         fi
-        continue
+        docker push "$primary"
+        log_success "Published: $primary"
     fi
-
-    # Tag only the exact image just built. Listing local images and taking the
-    # first repository match can select another architecture or an older build.
-    for tag_version in "$FULL_VERSION" "$VERSION" "$CURRENT_COMMIT_SHORT"; do
-        TARGET_TAG=$(image_version_tag "$RESOLVED_IMG" "$tag_version")
-        [ "$TARGET_TAG" = "$RESOLVED_IMG" ] && continue
-        if [ -n "$IMG_PLATFORMS" ]; then
-            docker buildx imagetools create -t "$TARGET_TAG" "$RESOLVED_IMG"
-        else
-            docker tag "$RESOLVED_IMG" "$TARGET_TAG"
-            docker push "$TARGET_TAG"
-        fi
-        log_success "Published: $TARGET_TAG"
+    for alias in "$@"; do
+        docker buildx imagetools create -t "$alias" "$primary"
+        log_success "Published: $alias"
     done
-    if [ -z "$IMG_PLATFORMS" ]; then
-        docker push "$RESOLVED_IMG"
+}
+
+# Wait for every worker even if one fails. A bare wait loses their exit codes.
+wait_for_publications() {
+    local pid failed=0
+    for pid in "$@"; do
+        wait "$pid" || failed=1
+    done
+    if [ "$failed" -ne 0 ]; then
+        log_error "Image publication failed!"
+        return 1
     fi
-    log_success "Built and pushed: $RESOLVED_IMG"
+}
+
+MAX_PARALLEL_IMAGES=4
+PUBLISH_PIDS=()
+PUBLISHED_TAGS=()
+for img in "${BUILT_IMAGES[@]}"; do
+    if [ "$PREVIEW_BUILD" = true ]; then
+        # The preview tag is the only destination, including for bake.
+        tags=("$(image_version_tag "$img" "$FULL_VERSION")")
+    else
+        tags=("$img")
+        declare -A seen_tags=(["$img"]=1)
+        for tag_version in "$FULL_VERSION" "$VERSION" "$CURRENT_COMMIT_SHORT"; do
+            target=$(image_version_tag "$img" "$tag_version")
+            if [ -z "${seen_tags[$target]}" ]; then
+                tags+=("$target")
+                seen_tags["$target"]=1
+            fi
+        done
+    fi
+    PUBLISHED_TAGS+=("${tags[@]}")
+    publish_image "$img" "${tags[@]}" &
+    PUBLISH_PIDS+=("$!")
+    if [ "${#PUBLISH_PIDS[@]}" -ge "$MAX_PARALLEL_IMAGES" ]; then
+        wait_for_publications "${PUBLISH_PIDS[@]}"
+        PUBLISH_PIDS=()
+    fi
 done
+wait_for_publications "${PUBLISH_PIDS[@]}"
 
 log_success "All images tagged and pushed!"
 
@@ -1034,23 +1051,5 @@ log_success "Version: $FULL_VERSION"
 log_success "Git Tag: $VERSION_TAG"
 echo ""
 log_info "Images pushed:"
-for img in $IMAGES; do
-    # Resolve environment variables in image name (same as tagging/pushing steps)
-    RESOLVED_IMG=$(echo "$img" | envsubst 2>/dev/null || echo "$img")
-    
-    # If still contains ${}, try to resolve with defaults
-    if [[ "$RESOLVED_IMG" =~ \$\{ ]]; then
-        RESOLVED_IMG=$(echo "$RESOLVED_IMG" | sed -E 's/\$\{([^:}]+):-([^}]+)\}/\2/g' | sed -E 's/\$\{([^}]+)\}/\1/g')
-    fi
-    
-    BASE_IMAGE="${RESOLVED_IMG%:*}"
-    if [ "$PREVIEW_BUILD" = true ]; then
-        echo "  - $(image_version_tag "$RESOLVED_IMG" "$FULL_VERSION")"
-        continue
-    fi
-    echo "  - $RESOLVED_IMG"
-    for tag_version in "$FULL_VERSION" "$VERSION" "$CURRENT_COMMIT_SHORT"; do
-        echo "  - $(image_version_tag "$RESOLVED_IMG" "$tag_version")"
-    done
-done
+printf '  - %s\n' "${PUBLISHED_TAGS[@]}"
 echo ""
