@@ -19,8 +19,8 @@ single line). An empty value defines no secret.
 
 Each secret is written to a 0600 file in OUT_DIR, and a compose override that
 declares them for every service with a ``build`` section is written to
-OVERRIDE. The override is used for the build only (``docker compose -f
-<compose> -f <override> build`` / ``docker buildx bake``), never by
+OVERRIDE. The override is used for the build only (``docker buildx bake
+-f <compose> -f <override> --push <services...>``), never by
 ``docker stack deploy``, so build secrets never become runtime secrets and
 never reach an image layer. Values are never printed; only the ids are.
 

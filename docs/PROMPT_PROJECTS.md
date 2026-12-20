@@ -77,7 +77,9 @@ mon-projet/
 ```
 
 
-Dans docker-compose.swarm.yml, les images specifiques au projet doivent pouvoir être buildées avec docker compose build et cibler la registry registry.methodinfo.fr qui est automatiquement accessible.
+Dans `docker-compose.swarm.yml`, chaque image du projet doit déclarer un service avec `build:` et `image:` qui cible le registre accessible à PulsarCD (par défaut `registry.methodinfo.fr`). Évitez le nom de service `default`, qui désigne le groupe de toutes les cibles dans Bake.
+
+PulsarCD regroupe les services à construire dans un seul appel à `docker buildx bake --push`. Les images sont publiées directement dans le registre. La plateforme de chaque service vient de `x-platforms`, puis de `BUILD_PLATFORMS` ou de `x-build-platforms` à la racine du fichier. Sans ces réglages, PulsarCD utilise `DOCKER_DEFAULT_PLATFORM` ou, à défaut, `linux/amd64`. Dès qu’un service à construire utilise une déclaration de plateformes, tout le lot passe par le builder `pulsarcd-multiarch`. Sinon, Bake utilise le builder `default`.
 
 
 **Exemple d'utilisation avec un projet specifique** :
@@ -220,7 +222,7 @@ Le fichier `.env.build` entier est aussi le secret `build_env`, à monter comme 
 
 L’ancienne forme reste acceptée : dans `devops/.env`, `BUILD_SECRET_<ID>=valeur` ou `BUILD_SECRET_<ID>_B64=...` donnent le secret `<id>`. Un même identifiant défini deux fois fait échouer le build.
 
-Au build, PulsarCD écrit chaque secret dans un fichier temporaire (mode 600, supprimé en fin de build) et ajoute un override compose **utilisé pour le build seulement** qui déclare ces secrets pour tous les services ayant une section `build:` (`docker compose build` comme `docker buildx bake`). Rien de tout cela n’est déployé, et seuls les identifiants apparaissent dans les logs.
+Au build, PulsarCD écrit chaque secret dans un fichier temporaire (mode 600, supprimé en fin de build) et passe à Bake un fichier Compose supplémentaire **utilisé pour le build seulement** qui déclare ces secrets pour tous les services ayant une section `build:`. Rien de tout cela n’est déployé, et seuls les identifiants apparaissent dans les logs.
 
 ```dotenv
 # devops/.env.build — exemple : token npm, keystore Android et ses mots de passe

@@ -26,9 +26,8 @@
 #
 # The script will:
 #   1. Update repository (checkout branch/commit if specified, or pull latest on current branch)
-#   2. Build all images defined in devops/docker-compose.swarm.yml
-#   3. Tag the git repo with semantic version (e.g., v1.0.42)
-#   4. Tag and push Docker images with the version
+#   2. Build missing images together with buildx bake --push
+#   3. Publish version and commit aliases, then tag the git repo when applicable
 #      When services share an image repository with different source tags,
 #      release tags include that variant (e.g. cuda-arm64-1.0.42, rocm-1.0.42).
 #
@@ -177,56 +176,42 @@ get_next_patch_number() {
     echo $((current_max + 1))
 }
 
-# Extract image names from docker-compose.swarm.yml
-# Returns images from services that have a 'build:' section
-get_images_from_compose() {
-    local compose_file="$1"
-    
-    # Simple approach: use awk to find services with both image: and build:
+# Keep each image paired with the service that actually builds it. A service
+# without a build section may reference the same image but is not a Bake target.
+get_build_services() {
     awk '
-    /^[[:space:]]{2}[a-zA-Z][a-zA-Z0-9_-]*:[[:space:]]*$/ {
-        # New service at indent 2 - save any previous service with image+build
-        if (current_image != "" && has_build) {
-            print current_image
-        }
-        current_image = ""
+    function emit() {
+        if (has_build && image != "")
+            print service "|" image "|" platforms
+    }
+    /^[[:space:]]{2}[^[:space:]#][^:]*:/ {
+        emit()
+        service = $0
+        sub(/:.*/, "", service)
+        gsub(/[[:space:]"\047]/, "", service)
+        # Bake converts dots in Compose service names to underscores.
+        gsub(/\./, "_", service)
+        image = platforms = ""
         has_build = 0
     }
-    /^[[:space:]]{4}image:[[:space:]]*/ {
-        # image: at indent 4 (direct child of service)
-        gsub(/^[[:space:]]+image:[[:space:]]*/, "")
-        gsub(/[[:space:]]*$/, "")
-        gsub(/"/, "")
-        gsub(/\047/, "")  # single quote
-        current_image = $0
+    /^[[:space:]]{4}(image|x-platforms):[[:space:]]*/ {
+        key = $1
+        sub(/^[[:space:]]+(image|x-platforms):[[:space:]]*/, "")
+        sub(/[[:space:]]*$/, "")
+        gsub(/["\047]/, "")
+        if (key == "image:") image = $0
+        else platforms = $0
     }
-    /^[[:space:]]{4}build:/ {
-        # build: at indent 4
-        has_build = 1
-    }
-    END {
-        # Output last service if it has image+build
-        if (current_image != "" && has_build) {
-            print current_image
-        }
-    }
-    ' "$compose_file" | while read -r img; do
-        # Resolve all environment variables (REGISTRY_URL, REPO_NAME, VERSION, etc.)
-        resolved=$(echo "$img" | envsubst 2>/dev/null)
-        if [ -n "$resolved" ] && ! echo "$resolved" | grep -q '\${'; then
-            echo "$resolved"
-        else
-            # Fallback: resolve ${VAR:-default} patterns manually
-            echo "$img" | sed -E 's/\$\{([^:}]+):-([^}]+)\}/\2/g' | sed -E 's/\$\{([^}]+)\}/\1/g'
-        fi
-    done
+    /^[[:space:]]{4}build:/ { has_build = 1 }
+    END { emit() }
+    ' "$1" | envsubst
 }
 
 # Distinct builds in one repository (e.g. :rocm and :cuda-arm64) must not
 # overwrite each other's release tags or satisfy each other's skip check.
 image_version_tag() {
     local image="$1" version="$2" other
-    for other in $IMAGES; do
+    for other in "${IMAGES[@]}"; do
         if [ "${other%:*}" = "${image%:*}" ] && [ "$other" != "$image" ]; then
             printf '%s:%s-%s\n' "${image%:*}" "${image##*:}" "$version"
             return
@@ -509,7 +494,7 @@ log_info "REPO_NAME=$REPO_NAME"
 # of devops/.env becomes a secret of every service with a build section,
 # through a compose override used for this build only (never deployed). The
 # whole .env.build is also the secret build_env. See build_secrets.py.
-COMPOSE_FILES=(-f "$COMPOSE_PATH")
+BAKE_ARGS=(-f "$COMPOSE_PATH")
 BUILD_ENV_FILE=""
 [ -f "$DEVOPS_PATH/.env.build" ] && BUILD_ENV_FILE="$DEVOPS_PATH/.env.build"
 if [ -n "$BUILD_ENV_FILE" ] || env | grep -q '^BUILD_SECRET_'; then
@@ -522,16 +507,32 @@ if [ -n "$BUILD_ENV_FILE" ] || env | grep -q '^BUILD_SECRET_'; then
         exit 1
     fi
     if [ -f "$BUILD_SECRETS_OVERRIDE" ]; then
-        COMPOSE_FILES+=(-f "$BUILD_SECRETS_OVERRIDE")
+        # Bake checks file-backed secrets outside the repository as well.
+        BAKE_ARGS+=(-f "$BUILD_SECRETS_OVERRIDE" "--allow=fs.read=$BUILD_SECRETS_DIR")
         log_info "Build secrets: $BUILD_SECRET_IDS"
     fi
 fi
 
 log_info "Reading images from compose file..."
-# Several services can share the same resolved image. Build and publish it once.
-IMAGES=$(get_images_from_compose "$COMPOSE_PATH" | awk '!seen[$0]++')
+IMAGES=()
+declare -A IMAGE_SERVICES IMAGE_PLATFORMS
+while IFS='|' read -r service img platforms; do
+    # envsubst leaves Compose defaults such as ${VAR:-default} intact.
+    if [[ "$img" == *'${'* ]]; then
+        img=$(printf '%s' "$img" | sed -E 's/\$\{([^:}]+):-([^}]+)\}/\2/g')
+    fi
+    if [[ ! "$service" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]] || [ -z "$img" ]; then
+        log_error "Cannot resolve build service and image in $COMPOSE_FILE"
+        exit 1
+    fi
+    # Several services can share the same resolved image. Build it once.
+    [ -z "${IMAGE_SERVICES[$img]}" ] || continue
+    IMAGES+=("$img")
+    IMAGE_SERVICES["$img"]="$service"
+    IMAGE_PLATFORMS["$img"]="$platforms"
+done < <(get_build_services "$COMPOSE_PATH")
 
-if [ -z "$IMAGES" ]; then
+if [ "${#IMAGES[@]}" -eq 0 ]; then
     log_error "No services with 'build:' section found in $COMPOSE_FILE"
     echo ""
     log_error "The script looks for services that have:"
@@ -579,7 +580,7 @@ fi
 
 echo ""
 log_info "Images to build:"
-for img in $IMAGES; do
+for img in "${IMAGES[@]}"; do
     echo "  - $img"
 done
 echo ""
@@ -587,7 +588,7 @@ echo ""
 # ============================================================================
 # Step 3b: Detect per-service and global multi-arch build requirements
 # ============================================================================
-# Global BUILD_PLATFORMS from env var or .env file (applies to ALL images)
+# Global fallback for services without an explicit x-platforms value.
 BUILD_PLATFORMS="${BUILD_PLATFORMS:-}"
 
 # Check for global x-build-platforms in compose file
@@ -599,107 +600,124 @@ if [ -z "$BUILD_PLATFORMS" ]; then
     fi
 fi
 
-# Build a map of per-service x-platforms from compose file.
-# Services with x-platforms will use buildx multi-arch; others use single-arch.
-# Format: "image_name=platforms" lines, e.g. "registry.../app:latest=linux/amd64,linux/arm64"
-declare -A IMAGE_PLATFORMS
-# Read them whatever happens, global list or not. The build loop below already
-# resolves "per-service > global > single-arch"; reading the map only when no
-# global list exists contradicted that and let the global win, which makes
-# x-platforms unreachable through the UI — it always sends a list. A service
-# that names its platforms means it. Composes that declare none are unaffected:
-# the map stays empty and the global still applies to everything.
-while IFS='=' read -r img plat; do
-    [ -n "$img" ] && [ -n "$plat" ] && IMAGE_PLATFORMS["$img"]="$plat"
-done < <(envsubst < "$COMPOSE_PATH" | awk '
-/^[[:space:]]{2}[a-zA-Z][a-zA-Z0-9_-]*:[[:space:]]*$/ {
-    if (current_image != "" && platforms != "") {
-        print current_image "=" platforms
-    }
-    current_image = ""; platforms = ""
-}
-/^[[:space:]]{4}image:[[:space:]]*/ {
-    img_line = $0; gsub(/^[[:space:]]+image:[[:space:]]*/, "", img_line); gsub(/[[:space:]]*$/, "", img_line)
-    gsub(/"/, "", img_line); gsub(/\047/, "", img_line)
-    current_image = img_line
-}
-/^[[:space:]]{4}x-platforms:[[:space:]]*/ {
-    p = $0; gsub(/^[[:space:]]+x-platforms:[[:space:]]*/, "", p); gsub(/[[:space:]]*$/, "", p)
-    gsub(/"/, "", p); gsub(/\047/, "", p)
-    platforms = p
-}
-END {
-    if (current_image != "" && platforms != "") {
-        print current_image "=" platforms
-    }
-}
-')
+# ============================================================================
+# Step 4a: Check which images already exist in registry
+# ============================================================================
+phase_start registry-check
+IMAGES_TO_BUILD=()
+IMAGES_SKIPPED=()
 
-if [ ${#IMAGE_PLATFORMS[@]} -gt 0 ]; then
-    for img in "${!IMAGE_PLATFORMS[@]}"; do
-        log_info "Per-service multi-arch: $img -> ${IMAGE_PLATFORMS[$img]}"
-    done
+for img in "${IMAGES[@]}"; do
+    TARGET_TAG=$(image_version_tag "$img" "$FULL_VERSION")
+
+    # New releases are normally absent. Listing tags avoids asking the registry
+    # for a missing manifest, which Distribution logs as an error. Verify any
+    # listed tag with Docker as before; auth/network/pagination failures also
+    # fall back to Docker instead of trusting an incomplete list.
+    TAG_STATUS=2
+    if [ "$PREVIEW_BUILD" = true ]; then
+        # A preview tag follows its branch: an existing image is an older
+        # commit, never a reason to skip. The layer cache keeps it cheap.
+        IMAGES_TO_BUILD+=("$img")
+        continue
+    fi
+    if [ "$NO_CACHE" != "--no-cache" ]; then
+        if python3 "$SCRIPT_DIR/registry_tag_exists.py" "$TARGET_TAG"; then
+            TAG_STATUS=0
+        else
+            TAG_STATUS=$?
+        fi
+    fi
+    if [ "$NO_CACHE" != "--no-cache" ] && [ "$TAG_STATUS" -ne 3 ] && docker manifest inspect "$TARGET_TAG" >/dev/null 2>&1; then
+        log_success "Image $TARGET_TAG already exists in registry — skipping build"
+        IMAGES_SKIPPED+=("$img")
+    else
+        IMAGES_TO_BUILD+=("$img")
+    fi
+done
+phase_end
+
+if [ "${#IMAGES_TO_BUILD[@]}" -eq 0 ]; then
+    log_success "All images already exist in registry for version $FULL_VERSION — nothing to build"
+    # Restore original state
+    if [ -n "$ORIGINAL_BRANCH" ] && [ "$ORIGINAL_BRANCH" != "HEAD" ]; then
+        CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "HEAD")
+        if [ "$CURRENT_BRANCH" != "$ORIGINAL_BRANCH" ]; then
+            git checkout "$ORIGINAL_BRANCH" 2>/dev/null || true
+        fi
+    fi
+    if [ "$STASHED" = true ]; then
+        git stash pop 2>/dev/null || true
+    fi
+    echo ""
+    echo "=============================================="
+    echo "  Build Skipped (images already exist)"
+    echo "=============================================="
+    echo ""
+    log_success "Version: $FULL_VERSION"
+    log_info "All images for this version are already in the registry."
+    log_info "Use --no-cache to force a rebuild."
+    echo ""
+    echo "--- COMPLETED ---"
+    exit 0
 fi
 
-# Determine if ANY image needs multi-arch (to know if we need a buildx builder)
-NEEDS_BUILDX=false
-if [ -n "$BUILD_PLATFORMS" ]; then
-    NEEDS_BUILDX=true
-elif [ ${#IMAGE_PLATFORMS[@]} -gt 0 ]; then
-    NEEDS_BUILDX=true
+if [ "${#IMAGES_SKIPPED[@]}" -gt 0 ]; then
+    log_info "Images to build (new): ${IMAGES_TO_BUILD[*]}"
+    log_info "Images skipped (already exist): ${IMAGES_SKIPPED[*]}"
 fi
 
-# Nothing else to decide: the compose file says what it needs, per service with
-# x-platforms or globally with x-build-platforms, and BUILD_PLATFORMS covers a
-# one-off from the command line. An external switch on top of that could only
-# contradict the file — which it did, silently discarding every declaration.
-
 # ============================================================================
-# Step 4: Build images
+# Step 4b: Build and push all selected services in one Bake invocation
 # ============================================================================
-log_info "Building Docker images..."
+abort_build() {
+    if [ -n "$ORIGINAL_BRANCH" ]; then
+        git checkout "$ORIGINAL_BRANCH" 2>/dev/null || true
+    fi
+    if [ "$STASHED" = true ]; then
+        git stash pop 2>/dev/null || true
+    fi
+    exit 1
+}
 
-# Build command with optional --no-cache flag
-BUILD_ARGS=""
+# Share the multi-arch builder across mixed batches so BuildKit can reuse
+# common stages. Only the platforms of targets still to build are required.
+BUILDER_NAME=default
+BAKE_TARGETS=()
+BAKE_ARGS+=("--allow=fs.read=$REPO_PATH" --push)
+REQUESTED_PLATFORMS=()
+PUSH_TAGS=()
 if [ "$NO_CACHE" = "--no-cache" ]; then
-    BUILD_ARGS="--no-cache"
+    BAKE_ARGS+=(--no-cache)
     log_info "Building with --no-cache (forced fresh build)"
 fi
 
-# Service that carries an image. The batch build below needs the names, not the
-# images: told to build nothing in particular, compose rebuilds every service of
-# the file — including those already built for another architecture, which then
-# fail on a base image that has no manifest for the default platform.
-_get_service_name_for_image() {
-    # Both sides resolved: the compose file is read through envsubst, so a raw
-    # "${REGISTRY}/name" coming from the caller would never match what it sees.
-    local img
-    img=$(printf '%s' "$1" | envsubst)
-    envsubst < "$COMPOSE_PATH" | awk -v target_img="$img" '
-    /^[[:space:]]{2}[a-zA-Z][a-zA-Z0-9_-]*:[[:space:]]*$/ {
-        if (current_image == target_img && service != "") { print service; found = 1; exit }
-        service = $0
-        gsub(/^[[:space:]]+/, "", service); gsub(/:[[:space:]]*$/, "", service)
-        current_image = ""
-    }
-    /^[[:space:]]{4}image:[[:space:]]*/ {
-        img_line = $0; gsub(/^[[:space:]]+image:[[:space:]]*/, "", img_line); gsub(/[[:space:]]*$/, "", img_line)
-        gsub(/"/, "", img_line); gsub(/\047/, "", img_line)
-        current_image = img_line
-    }
-    END {
-        # exit above still runs END: without the flag the name is printed twice.
-        if (!found && current_image == target_img && service != "") print service
-    }
-    '
-}
+for img in "${IMAGES_TO_BUILD[@]}"; do
+    service="${IMAGE_SERVICES[$img]}"
+    # Bake expands "default" to the full group even for a service named default.
+    if [ "$service" = default ]; then
+        log_error "Cannot target service 'default' without building the entire Bake group"
+        abort_build
+    fi
+    platforms="${IMAGE_PLATFORMS[$img]:-$BUILD_PLATFORMS}"
+    if [ -n "$platforms" ]; then
+        BUILDER_NAME=pulsarcd-multiarch
+    else
+        platforms="${DOCKER_DEFAULT_PLATFORM:-linux/amd64}"
+    fi
+    platforms="${platforms//[[:space:]]/}"
+    # Previews must never overwrite the Compose tag used by production.
+    push_tag="$img"
+    if [ "$PREVIEW_BUILD" = true ]; then
+        push_tag=$(image_version_tag "$img" "$FULL_VERSION")
+    fi
+    BAKE_TARGETS+=("$service")
+    BAKE_ARGS+=(--set "$service.platform=$platforms" --set "$service.tags=$push_tag")
+    REQUESTED_PLATFORMS+=("$platforms")
+    PUSH_TAGS+=("$push_tag")
+    log_info "Building $service: $push_tag ($platforms)"
+done
 
-# Select the buildx builder according to NEEDS_BUILDX.
-# - Multi-arch: dedicated docker-container builder (supports QEMU cross-build).
-# - Single-arch: explicitly switch to the host docker engine ('default')
-#   builder so we don't inherit a previously set docker-container default,
-#   which is heavier (separate buildkit container, no shared image cache).
-#
 # Creation options of the docker-container builder, exported by PulsarCD from
 # its github.* settings (see README "BuildKit builder options"):
 #   BUILDKIT_GC_KEEP_STORAGE  cache kept by the builder's GC, e.g. "150GB".
@@ -786,9 +804,8 @@ _create_builder() {
 }
 
 phase_start builder-setup
-if [ "$NEEDS_BUILDX" = true ]; then
-    BUILDER_NAME="pulsarcd-multiarch"
-    _prepare_builder_options "$BUILDER_NAME" || exit 1
+if [ "$BUILDER_NAME" != default ]; then
+    _prepare_builder_options "$BUILDER_NAME" || abort_build
     if ! docker buildx inspect "$BUILDER_NAME" >/dev/null 2>&1; then
         _create_builder
     else
@@ -813,299 +830,96 @@ if [ "$NEEDS_BUILDX" = true ]; then
         fi
     fi
     [ -n "$BUILDKITD_CONFIG_TMP" ] && rm -f "$BUILDKITD_CONFIG_TMP"
-else
-    if docker buildx inspect default >/dev/null 2>&1; then
-        log_info "Single-arch build: using host docker engine builder (default)"
-        docker buildx use default
-    fi
 fi
 
-# Cache size per builder used, logged at the end of every build (success or
-# failure) so an eviction between two builds shows up in the run history.
+# Keep the host cache baseline alongside the dedicated builder's usage.
 _log_builder_cache_usage() {
     local builder usage
-    for builder in default ${BUILDER_NAME:+"$BUILDER_NAME"}; do
-        [ "$builder" = default ] || [ "$NEEDS_BUILDX" = true ] || continue
+    local builders=(default)
+    [ "$BUILDER_NAME" = default ] || builders+=("$BUILDER_NAME")
+    for builder in "${builders[@]}"; do
         usage=$(docker buildx du --builder "$builder" 2>/dev/null |
             grep -E '^(Shared|Private|Reclaimable|Total):' | tr -s ' \t' ' ' | paste -sd ';' -) || true
         log_info "Build cache [$builder]: ${usage:-unavailable}"
     done
 }
 
-# ============================================================================
-# Step 3d: Refuse a builder that cannot produce the requested architectures
-# ============================================================================
-# Asked for an architecture it cannot run, buildkit fails late and expensively:
-# it resolves and pulls the whole base image, then dies on the first RUN with
-# "exec format error" — after twenty gigabytes and no explanation. The builder
-# knows its platforms up front, so ask it.
-if [ "$NEEDS_BUILDX" = true ]; then
-    _normalize_platforms() {
-        # One platform per line, trimmed. The trailing star marks a node's
-        # native platform ("linux/arm64*") and is decoration, not part of the
-        # name: keeping it rejects the architecture that is best supported.
-        tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/\*$//' | grep -v '^$' | sort -u
-    }
+# Fail before pulling base images if the builder cannot run a requested platform.
+_normalize_platforms() {
+    # One platform per line, trimmed. The trailing star marks a node's
+    # native platform ("linux/arm64*") and is decoration, not part of the
+    # name: keeping it rejects the architecture that is best supported.
+    tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/\*$//' | grep -v '^$' | sort -u
+}
 
-    WANTED_PLATFORMS=$(printf '%s\n' "$BUILD_PLATFORMS" ${IMAGE_PLATFORMS[@]+"${IMAGE_PLATFORMS[@]}"} | _normalize_platforms)
-    AVAILABLE_PLATFORMS=$(docker buildx inspect --bootstrap "$BUILDER_NAME" 2>/dev/null |
-        sed -n 's/^[[:space:]]*Platforms:[[:space:]]*//p' | _normalize_platforms)
+WANTED_PLATFORMS=$(printf '%s\n' "${REQUESTED_PLATFORMS[@]}" | _normalize_platforms)
+if ! BUILDER_DETAILS=$(docker buildx inspect --bootstrap "$BUILDER_NAME"); then
+    log_error "Could not inspect builder '$BUILDER_NAME'"
+    abort_build
+fi
+AVAILABLE_PLATFORMS=$(printf '%s\n' "$BUILDER_DETAILS" |
+    sed -n 's/^[[:space:]]*Platforms:[[:space:]]*//p' | _normalize_platforms)
 
-    MISSING_PLATFORMS=""
-    for plat in $WANTED_PLATFORMS; do
-        printf '%s\n' "$AVAILABLE_PLATFORMS" | grep -qx -- "$plat" || MISSING_PLATFORMS="$MISSING_PLATFORMS $plat"
-    done
+MISSING_PLATFORMS=""
+for plat in $WANTED_PLATFORMS; do
+    printf '%s\n' "$AVAILABLE_PLATFORMS" | grep -Fqx -- "$plat" || MISSING_PLATFORMS="$MISSING_PLATFORMS $plat"
+done
 
-    if [ -n "$MISSING_PLATFORMS" ]; then
-        log_error "Builder '$BUILDER_NAME' cannot build:$MISSING_PLATFORMS"
-        log_info "It offers: $(echo $AVAILABLE_PLATFORMS | tr '\n' ' ')"
-        log_info ""
-        log_info "Add a node of that architecture to the builder — native, and by far the fastest:"
+if [ -n "$MISSING_PLATFORMS" ]; then
+    log_error "Builder '$BUILDER_NAME' cannot build:$MISSING_PLATFORMS"
+    log_info "It offers: $(echo $AVAILABLE_PLATFORMS | tr '\n' ' ')"
+    log_info ""
+    if [ "$BUILDER_NAME" != default ]; then
+        log_info "Add a native node of that architecture to the builder:"
         log_info "  docker context create <node> --docker host=ssh://<user>@<host>"
         log_info "  docker buildx create --append --name $BUILDER_NAME --node <node-name> --platform <platform> <node>"
-        log_info ""
-        log_info "Or emulate it on this host, which is much slower and lost on reboot:"
-        log_info "  docker run --privileged --rm tonistiigi/binfmt --install <arch>"
-        exit 1
     fi
-
-    log_success "Builder '$BUILDER_NAME' covers: $(echo $WANTED_PLATFORMS | tr '\n' ' ')"
+    log_info ""
+    log_info "Emulation on this host is slower and lost on reboot:"
+    log_info "  docker run --privileged --rm tonistiigi/binfmt --install <arch>"
+    abort_build
 fi
+
+log_success "Builder '$BUILDER_NAME' covers: $(echo $WANTED_PLATFORMS | tr '\n' ' ')"
+
 phase_end
 
-# ============================================================================
-# Step 4a: Check which images already exist in registry
-# ============================================================================
-phase_start registry-check
-IMAGES_TO_BUILD=""
-IMAGES_SKIPPED=""
-ALL_IMAGES_EXIST=true
-
-for img in $IMAGES; do
-    RESOLVED_IMG=$(echo "$img" | envsubst 2>/dev/null || echo "$img")
-    if [[ "$RESOLVED_IMG" =~ \$\{ ]]; then
-        RESOLVED_IMG=$(echo "$RESOLVED_IMG" | sed -E 's/\$\{([^:}]+):-([^}]+)\}/\2/g' | sed -E 's/\$\{([^}]+)\}/\1/g')
-    fi
-    BASE_IMAGE="${RESOLVED_IMG%:*}"
-    TARGET_TAG=$(image_version_tag "$RESOLVED_IMG" "$FULL_VERSION")
-
-    # New releases are normally absent. Listing tags avoids asking the registry
-    # for a missing manifest, which Distribution logs as an error. Verify any
-    # listed tag with Docker as before; auth/network/pagination failures also
-    # fall back to Docker instead of trusting an incomplete list.
-    TAG_STATUS=2
-    if [ "$PREVIEW_BUILD" = true ]; then
-        # A preview tag follows its branch: an existing image is an older
-        # commit, never a reason to skip. The layer cache keeps it cheap.
-        IMAGES_TO_BUILD="$IMAGES_TO_BUILD $img"
-        ALL_IMAGES_EXIST=false
-        continue
-    fi
-    if [ "$NO_CACHE" != "--no-cache" ]; then
-        if python3 "$SCRIPT_DIR/registry_tag_exists.py" "$TARGET_TAG"; then
-            TAG_STATUS=0
-        else
-            TAG_STATUS=$?
-        fi
-    fi
-    if [ "$NO_CACHE" != "--no-cache" ] && [ "$TAG_STATUS" -ne 3 ] && docker manifest inspect "$TARGET_TAG" >/dev/null 2>&1; then
-        log_success "Image $TARGET_TAG already exists in registry — skipping build"
-        IMAGES_SKIPPED="$IMAGES_SKIPPED $img"
-    else
-        IMAGES_TO_BUILD="$IMAGES_TO_BUILD $img"
-        ALL_IMAGES_EXIST=false
-    fi
-done
+# Never invoke Bake without explicit targets: that would build the whole file.
+log_info "Building Docker images with $BUILDER_NAME: ${BAKE_TARGETS[*]}"
+phase_start bake
+BAKE_STATUS=0
+(cd "$DEVOPS_PATH" && docker buildx bake --builder "$BUILDER_NAME" "${BAKE_ARGS[@]}" "${BAKE_TARGETS[@]}") || BAKE_STATUS=$?
 phase_end
-
-if [ "$ALL_IMAGES_EXIST" = true ]; then
-    log_success "All images already exist in registry for version $FULL_VERSION — nothing to build"
-    # Restore original state
-    if [ -n "$ORIGINAL_BRANCH" ] && [ "$ORIGINAL_BRANCH" != "HEAD" ]; then
-        CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "HEAD")
-        if [ "$CURRENT_BRANCH" != "$ORIGINAL_BRANCH" ]; then
-            git checkout "$ORIGINAL_BRANCH" 2>/dev/null || true
+if [ "$BAKE_STATUS" -ne 0 ]; then
+    log_error "Bake failed for: ${BAKE_TARGETS[*]}"
+    # Registry metadata is fetched by buildkitd itself, before any
+    # Dockerfile RUN. Show its resolver separately from the host's;
+    # a long-lived builder can retain obsolete DNS servers.
+    log_info "Build host DNS servers:"
+    awk '$1 == "nameserver" { print }' /etc/resolv.conf || true
+    printf '%s\n' "$BUILDER_DETAILS"
+    while IFS= read -r node; do
+        [ -n "$node" ] || continue
+        container="buildx_buildkit_${node}"
+        if docker container inspect "$container" >/dev/null 2>&1; then
+            log_info "Local builder $node DNS servers:"
+            docker exec "$container" cat /etc/resolv.conf 2>/dev/null |
+                awk '$1 == "nameserver" { print }' || true
         fi
-    fi
-    if [ "$STASHED" = true ]; then
-        git stash pop 2>/dev/null || true
-    fi
-    echo ""
-    echo "=============================================="
-    echo "  Build Skipped (images already exist)"
-    echo "=============================================="
-    echo ""
-    log_success "Version: $FULL_VERSION"
-    log_info "All images for this version are already in the registry."
-    log_info "Use --no-cache to force a rebuild."
-    echo ""
-    echo "--- COMPLETED ---"
-    exit 0
-fi
-
-if [ -n "$IMAGES_SKIPPED" ]; then
-    log_info "Images to build (new):$(echo "$IMAGES_TO_BUILD" | sed 's/ /\n  - /g')"
-    log_info "Images skipped (already exist):$(echo "$IMAGES_SKIPPED" | sed 's/ /\n  - /g')"
-    echo ""
-fi
-
-# ============================================================================
-# Step 4b: Build images that don't already exist
-# ============================================================================
-
-# Collect single-arch images to build via docker compose
-SINGLEARCH_IMAGES=""
-SINGLEARCH_SERVICES=""
-# Cleared as soon as one image cannot be traced back to a service: naming only
-# some of them would leave the others unbuilt, so it is all or nothing.
-SINGLEARCH_NAMED=true
-
-BUILD_FAILED=false
-BUILT_IMAGES=()
-for img in $IMAGES_TO_BUILD; do
-    RESOLVED_IMG=$(echo "$img" | envsubst 2>/dev/null || echo "$img")
-    if [[ "$RESOLVED_IMG" =~ \$\{ ]]; then
-        RESOLVED_IMG=$(echo "$RESOLVED_IMG" | sed -E 's/\$\{([^:}]+):-([^}]+)\}/\2/g' | sed -E 's/\$\{([^}]+)\}/\1/g')
-    fi
-    BUILT_IMAGES+=("$RESOLVED_IMG")
-    BASE_IMAGE="${RESOLVED_IMG%:*}"
-
-    # Determine platforms for this image: per-service > global > single-arch
-    # Resolved key: the map is built from the compose file read through
-    # envsubst, so it is keyed by "registry.../name:tag", never by the raw
-    # "${REGISTRY}/name:tag" this loop iterates over. Looking it up unresolved
-    # always missed, and every image silently fell back to the global list.
-    IMG_PLATFORMS="${IMAGE_PLATFORMS[$RESOLVED_IMG]:-$BUILD_PLATFORMS}"
-
-    if [ -n "$IMG_PLATFORMS" ]; then
-        # ── Multi-arch build using docker buildx ──
-        SVC_NAME=$(_get_service_name_for_image "$RESOLVED_IMG")
-        if [ -z "$SVC_NAME" ]; then
-            log_error "Cannot find the compose service for $RESOLVED_IMG"
-            BUILD_FAILED=true
-            break
-        fi
-
-        # Bake reads the complete Compose build, including args, empty values,
-        # target and context. The selected builder routes arm64 to its ARM node.
-        # Publish the exact compose tag, never an unrelated :latest image.
-        # A preview publishes its own tag only: pushing the compose tag from a
-        # feature branch would overwrite what production references.
-        PUSH_TAG="$RESOLVED_IMG"
-        [ "$PREVIEW_BUILD" = true ] && PUSH_TAG=$(image_version_tag "$RESOLVED_IMG" "$FULL_VERSION")
-        BUILDX_CMD=(docker buildx bake --builder "$BUILDER_NAME" "${COMPOSE_FILES[@]}"
-            # Compose contexts such as .. are outside the devops working
-            # directory. Grant read access to this repository for this build.
-            "--allow=fs.read=$REPO_PATH"
-            --set "$SVC_NAME.platform=$IMG_PLATFORMS"
-            --set "$SVC_NAME.tags=$PUSH_TAG" --push)
-        [ "$NO_CACHE" = "--no-cache" ] && BUILDX_CMD+=(--no-cache)
-        BUILDX_CMD+=("$SVC_NAME")
-
-        log_info "Building multi-arch: $RESOLVED_IMG"
-        log_info "  Platforms: $IMG_PLATFORMS"
-
-        phase_start "bake:$SVC_NAME"
-        BAKE_STATUS=0
-        (cd "$DEVOPS_PATH" && "${BUILDX_CMD[@]}") || BAKE_STATUS=$?
-        phase_end
-        if [ "$BAKE_STATUS" -ne 0 ]; then
-            log_error "Multi-arch build failed for $BASE_IMAGE!"
-            # Registry metadata is fetched by buildkitd itself, before any
-            # Dockerfile RUN. Show its resolver separately from the host's;
-            # a long-lived builder can retain obsolete DNS servers.
-            log_info "Build host DNS servers:"
-            awk '$1 == "nameserver" { print }' /etc/resolv.conf || true
-            BUILDER_DETAILS=$(docker buildx inspect "$BUILDER_NAME" 2>/dev/null) || true
-            printf '%s\n' "$BUILDER_DETAILS"
-            while IFS= read -r node; do
-                [ -n "$node" ] || continue
-                container="buildx_buildkit_${node}"
-                if docker container inspect "$container" >/dev/null 2>&1; then
-                    log_info "Local builder $node DNS servers:"
-                    docker exec "$container" cat /etc/resolv.conf 2>/dev/null |
-                        awk '$1 == "nameserver" { print }' || true
-                fi
-            done < <(printf '%s\n' "$BUILDER_DETAILS" |
-                awk '/^Nodes:/ { nodes = 1 } nodes && /^Name:/ { print $2 }')
-            BUILD_FAILED=true
-            break
-        fi
-        log_success "Built and pushed: $BASE_IMAGE (multi-arch: $IMG_PLATFORMS)"
-    else
-        # ── Single-arch: collect for batch build via docker compose ──
-        SINGLEARCH_IMAGES="$SINGLEARCH_IMAGES $img"
-        SVC_NAME=$(_get_service_name_for_image "$img")
-        if [ -n "$SVC_NAME" ]; then
-            SINGLEARCH_SERVICES="$SINGLEARCH_SERVICES $SVC_NAME"
-        else
-            SINGLEARCH_NAMED=false
-        fi
-    fi
-done
-
-# Build remaining single-arch images in one batch via docker compose
-if [ "$BUILD_FAILED" = false ] && [ -n "$SINGLEARCH_IMAGES" ]; then
-    # Default to linux/amd64 unless DOCKER_DEFAULT_PLATFORM is already set
-    export DOCKER_DEFAULT_PLATFORM="${DOCKER_DEFAULT_PLATFORM:-linux/amd64}"
-    # The host engine, not the multi-arch builder: these images need no other
-    # architecture, and leaving a remote node in the path makes compose load
-    # every build context through one SSH connection — which it refuses with
-    # "only one connection allowed".
-    docker buildx use default 2>/dev/null || true
-
-    # Naming the services keeps compose off the ones handled above by buildx,
-    # and off those already in the registry. Without a name it builds the whole
-    # file, so an arm64-only service is rebuilt for amd64 and the run dies on
-    # "no match for platform in manifest".
-    if [ "$SINGLEARCH_NAMED" = true ]; then
-        log_info "Building single-arch images via docker compose (platform: $DOCKER_DEFAULT_PLATFORM):$SINGLEARCH_SERVICES"
-        BUILD_TARGETS="$SINGLEARCH_SERVICES"
-    else
-        log_warning "Could not name every single-arch service, falling back to building the whole compose file"
-        BUILD_TARGETS=""
-    fi
-    phase_start compose-build
-    COMPOSE_STATUS=0
-    docker compose "${COMPOSE_FILES[@]}" build $BUILD_ARGS $BUILD_TARGETS || COMPOSE_STATUS=$?
-    phase_end
-    if [ "$COMPOSE_STATUS" -ne 0 ]; then
-        log_error "Docker compose build failed!"
-        BUILD_FAILED=true
-    fi
-fi
-
-if [ "$BUILD_FAILED" = true ]; then
+    done < <(printf '%s\n' "$BUILDER_DETAILS" |
+        awk '/^Nodes:/ { nodes = 1 } nodes && /^Name:/ { print $2 }')
     _log_builder_cache_usage
-    if [ -n "$ORIGINAL_BRANCH" ]; then
-        git checkout "$ORIGINAL_BRANCH" 2>/dev/null || true
-    fi
-    if [ "$STASHED" = true ]; then
-        git stash pop 2>/dev/null || true
-    fi
-    exit 1
+    abort_build
 fi
-
-log_success "All images built successfully!"
+log_success "All images built and pushed successfully!"
 _log_builder_cache_usage
 
 # ============================================================================
-# Step 5: Tag and push images
+# Step 5: Publish additional tags in the registry
 # ============================================================================
-phase_start push-tags
-log_info "Tagging images with version: $FULL_VERSION"
-
-publish_image() {
-    local image="$1" primary="$2" alias
-    shift 2
-    # Bake already pushed the primary tag. Compose built a local image only.
-    if [ -z "${IMAGE_PLATFORMS[$image]:-$BUILD_PLATFORMS}" ]; then
-        if [ "$image" != "$primary" ]; then
-            docker tag "$image" "$primary"
-        fi
-        docker push "$primary"
-        log_success "Published: $primary"
-    fi
+publish_aliases() {
+    local primary="$1" alias
+    shift
     for alias in "$@"; do
         docker buildx imagetools create -t "$alias" "$primary"
         log_success "Published: $alias"
@@ -1124,26 +938,25 @@ wait_for_publications() {
     fi
 }
 
+phase_start push-tags
 MAX_PARALLEL_IMAGES=4
 PUBLISH_PIDS=()
 PUBLISHED_TAGS=()
-for img in "${BUILT_IMAGES[@]}"; do
-    if [ "$PREVIEW_BUILD" = true ]; then
-        # The preview tag is the only destination, including for bake.
-        tags=("$(image_version_tag "$img" "$FULL_VERSION")")
-    else
-        tags=("$img")
-        declare -A seen_tags=(["$img"]=1)
-        for tag_version in "$FULL_VERSION" "$VERSION" "$CURRENT_COMMIT_SHORT"; do
-            target=$(image_version_tag "$img" "$tag_version")
-            if [ -z "${seen_tags[$target]}" ]; then
-                tags+=("$target")
-                seen_tags["$target"]=1
-            fi
-        done
-    fi
-    PUBLISHED_TAGS+=("${tags[@]}")
-    publish_image "$img" "${tags[@]}" &
+for img in "${PUSH_TAGS[@]}"; do
+    PUBLISHED_TAGS+=("$img")
+    [ "$PREVIEW_BUILD" = true ] && continue
+
+    aliases=()
+    declare -A seen_tags=(["$img"]=1)
+    for tag_version in "$FULL_VERSION" "$VERSION" "$CURRENT_COMMIT_SHORT"; do
+        target=$(image_version_tag "$img" "$tag_version")
+        if [ -z "${seen_tags[$target]}" ]; then
+            aliases+=("$target")
+            seen_tags["$target"]=1
+        fi
+    done
+    PUBLISHED_TAGS+=("${aliases[@]}")
+    publish_aliases "$img" "${aliases[@]}" &
     PUBLISH_PIDS+=("$!")
     if [ "${#PUBLISH_PIDS[@]}" -ge "$MAX_PARALLEL_IMAGES" ]; then
         wait_for_publications "${PUBLISH_PIDS[@]}"

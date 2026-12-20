@@ -68,7 +68,7 @@ For production? Not yet. But the gap is closing fast. And when it does, PulsarCD
 - **Environment Management**: Configure environment variables per stack
 - **Tag Selection**: Deploy specific versions or latest builds
 - **Verified Deploys & Auto-Rollback**: A deploy only succeeds once every service runs the new version (and an optional health URL answers); otherwise the previous version is redeployed automatically — see [Post-deploy verification and rollback](#post-deploy-verification-and-rollback)
-- **Run History**: Every build, test, QA and deploy run is kept in VictoriaLogs with its full, searchable log (who/what triggered it, version, commit, duration, error excerpt). Builds also record the duration of each step (`##pulsarcd-phase <name> start|end <epoch>` markers printed by `scripts/build-push.sh`: git-checkout, builder-setup, registry-check, bake:<service>, compose-build, push-tags, git-tag), shown per run with a median/p90 build-duration chart per stack - Stacks > History
+- **Run History**: Every build, test, QA and deploy run is kept in VictoriaLogs with its full, searchable log (who/what triggered it, version, commit, duration, error excerpt). Builds also record the duration of each step (`##pulsarcd-phase <name> start|end <epoch>` markers printed by `scripts/build-push.sh`: git-checkout, registry-check, builder-setup, bake, push-tags, git-tag), shown per run with a median/p90 build-duration chart per stack - Stacks > History
 - **Notifications**: Pipeline failures, automatic edge bans and recurring errors pushed to ntfy, a Discord/Slack webhook or e-mail (see [Notifications](#notifications))
 - **Branch Previews**: Deploy any branch as an isolated preview at `<branch-slug>.<your-host>`, with automatic expiry (see [Preview environments](#preview-environments))
 
@@ -1316,7 +1316,12 @@ Two symptoms come from the build engines rather than from the application:
   `docker-container` builder runs on a bridge network whose DNS or MTU can
   differ from the host's.
 
-Every build ends with one line per builder used, from `docker buildx du`:
+`scripts/build-push.sh` sends the remaining named services to a single
+`docker buildx bake --push` after the registry checks. If any target declares
+platforms, `pulsarcd-multiarch` handles the entire batch, including single-arch
+targets, so they can share build stages. Otherwise Bake uses `default`.
+The script logs the host cache and, when selected, the dedicated builder's
+cache with `docker buildx du`.
 
 ```
 [INFO] Build cache [default]: Shared: 1.5GB;Private: 20GB;Reclaimable: 21.5GB;Total: 21.5GB
