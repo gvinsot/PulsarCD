@@ -12,6 +12,7 @@ from typing import Dict, List, Optional
 
 import structlog
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 from shared.clock import utcnow
 
@@ -19,6 +20,21 @@ from . import run_history
 from .pipeline_state import CONVERGE_TIMEOUT_TRANSITIONS
 
 logger = structlog.get_logger()
+
+# mcp >= 1.23 turns DNS-rebinding protection on by default when FastMCP's host
+# is localhost (PYSEC-2026-1617) and then answers 421 to any request whose
+# Host header is not localhost.  These two servers are mounted under the
+# public deployment hostname (/ai, /ai/actions), so the localhost default
+# would refuse every MCP call in production.  The threat the SDK targets -- an
+# unauthenticated server -- does not apply here: MCPAuthMiddleware requires a
+# Bearer token on every request, and a rebinding attacker's page cannot obtain
+# one (the token is not a cookie and cross-origin custom headers need a CORS
+# preflight the attacker does not pass).  Host/origin validation is therefore
+# disabled explicitly instead of being left to the localhost default; the
+# request body size limit the same settings carry stays at the SDK default.
+_MCP_TRANSPORT_SECURITY = TransportSecuritySettings(
+    enable_dns_rebinding_protection=False,
+)
 
 mcp_read = FastMCP(
     name="PulsarCD Read",
@@ -50,6 +66,7 @@ mcp_read = FastMCP(
     ),
     stateless_http=True,
     json_response=True,
+    transport_security=_MCP_TRANSPORT_SECURITY,
 )
 
 mcp_actions = FastMCP(
@@ -80,6 +97,7 @@ mcp_actions = FastMCP(
     ),
     stateless_http=True,
     json_response=True,
+    transport_security=_MCP_TRANSPORT_SECURITY,
 )
 
 # ---------------------------------------------------------------------------

@@ -1,9 +1,15 @@
 -c security-constraints.txt
 
-# Web Framework (pinned - auth middleware depends on starlette 0.35.x behavior)
-fastapi==0.109.0
-uvicorn[standard]==0.27.0
-starlette>=0.35.0,<0.36.0
+# Web Framework
+# FastAPI 0.133 is the first release whose Starlette requirement is unbounded,
+# which lets Starlette 1.3.1 in: that Starlette clears every published
+# advisory (multipart DoS, urlencoded form limits, request.url reconstruction,
+# HTTPEndpoint dispatch, Windows StaticFiles SSRF).  The auth middleware no
+# longer depends on Starlette 0.35.x behavior: it reads the routed path from
+# the ASGI scope and only relies on documented middleware body replay.
+fastapi==0.133.0
+uvicorn[standard]>=0.31.1
+starlette>=1.3.1,<2.0.0
 python-multipart>=0.0.9
 
 # SSH & System
@@ -11,17 +17,23 @@ paramiko>=3.4.0
 asyncssh>=2.14.2
 
 # Data & Async
-# The MCP version compatible with our Starlette pin imports eval_type_backport,
-# which Pydantic removed in 2.14. Lift this cap with the FastAPI/Starlette upgrade.
-pydantic>=2.5.3,<2.14
+# The cap that kept Pydantic below 2.14 is gone: it existed because the old
+# MCP pin imported eval_type_backport, which Pydantic 2.14 removed.  MCP
+# 1.30+ (below) no longer does, and requires Pydantic >= 2.11.
+pydantic>=2.11.0,<3
 pydantic-settings>=2.5.2
 aiohttp>=3.9.1
 
 # Scheduling
 apscheduler>=3.10.4
 
-# Authentication (pinned - newer versions may change jwt.decode behavior)
-PyJWT==2.8.0
+# Authentication
+# >= 2.15 clears every published advisory with a fix: the `crit` header
+# validation bypass (2.12), the JWK-as-HMAC-secret confusion (2.13) and the
+# 2.14/2.15 token-validation fixes.  decode() is called with pinned
+# algorithms and an explicit audience, so the behavior changes between 2.8
+# and 2.15 do not affect the call sites (covered by tests/test_security.py).
+PyJWT>=2.15.0,<3
 # Required by PyJWT for RS256, which is what Google signs ID tokens with.
 # Present transitively via paramiko/asyncssh, but declared here because
 # backend/google_auth.py depends on it directly.
@@ -32,7 +44,12 @@ psycopg[binary]>=3.2,<4
 bcrypt>=4.0.0
 
 # MCP (Model Context Protocol)
-mcp>=1.9.0
+# >= 1.30 clears every published advisory (DNS-rebinding protection on by
+# default for localhost servers, token audience validation, OAuth client
+# credential binding) and drops the eval_type_backport import that forced
+# the old Pydantic cap.  Stay on the 1.x line: 2.x renames the FastMCP API
+# this project uses.
+mcp>=1.30.0,<2
 
 # Utilities
 python-dateutil>=2.8.2

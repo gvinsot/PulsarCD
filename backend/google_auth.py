@@ -182,15 +182,14 @@ class GoogleIdTokenVerifier:
                 key,
                 algorithms=["RS256"],
                 audience=self._client_id,
+                # PyJWT >= 2.10 accepts a container of issuers; Google mints
+                # ID tokens with either spelling.
+                issuer=GOOGLE_ISSUERS,
                 leeway=_CLOCK_SKEW_SECONDS,
                 options={"require": ["exp", "iat", "aud", "iss", "sub"]},
             )
         except jwt.PyJWTError as e:
             raise GoogleTokenError(f"Google credential rejected: {e}") from e
-
-        # PyJWT 2.8 takes a single issuer string; Google uses two spellings.
-        if claims.get("iss") not in GOOGLE_ISSUERS:
-            raise GoogleTokenError("Google credential was not issued by Google")
 
         email = claims.get("email")
         if not isinstance(email, str) or not email.strip():

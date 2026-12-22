@@ -327,9 +327,11 @@ ruff or mypy error fails the test build (and `scripts/test.sh`) before any test
 runs. Starting that test image runs both Python and JavaScript suites. Both
 static tools are configured permissively in `pyproject.toml`: they report
 likely bugs (undefined names, unknown attributes, wrong call signatures), not
-style. pip-audit only warns because the deliberately pinned FastAPI/Starlette
-and PyJWT versions carry advisories until the framework upgrade; set
-`PULSARCD_SKIP_AUDIT=1` to skip it offline.
+style. pip-audit only warns so that a newly published advisory, or an
+unreachable vulnerability database, cannot fail a build of unchanged code; the
+dependency floors in `requirements.txt` track the fixed versions of every
+advisory known at the time of writing. Set `PULSARCD_SKIP_AUDIT=1` to skip it
+offline.
 
 ### Project Structure
 

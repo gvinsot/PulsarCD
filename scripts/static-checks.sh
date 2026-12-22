@@ -13,12 +13,13 @@
 #   ruff check   - blocking. Likely-bug rules only (pyflakes, syntax, ...).
 #   mypy         - blocking. Permissive: unknown attributes/names, bad calls.
 #   pip-audit    - warning only. Audits the packages installed in the current
-#                  environment. It does not block: requirements.txt pins
-#                  FastAPI/Starlette and PyJWT on purpose (see the comments
-#                  there) and those pins carry advisories that only the planned
-#                  framework upgrade can clear; a newly published advisory, or
-#                  an unreachable vulnerability database, would otherwise fail
-#                  builds of unchanged code.
+#                  environment. It does not block: a newly published advisory,
+#                  or an unreachable vulnerability database, would otherwise
+#                  fail builds of unchanged code. The dependency floors in
+#                  requirements.txt track the fixed versions of every advisory
+#                  known at the time of writing, so a warning here means
+#                  something new appeared (or the audit could not run) and
+#                  deserves a look, not a broken build.
 #
 # Environment:
 #   PULSARCD_SKIP_AUDIT=1  - skip pip-audit (offline builds)

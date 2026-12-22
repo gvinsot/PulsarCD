@@ -6,8 +6,9 @@ unambiguous: it means an attacker-reachable behaviour came back, not that a
 feature changed shape.
 
 Each class names the finding it guards (C1, C2, C3/H1, H2, H3, H4, H5, M1, M3,
-M5, M6 and the SSH host-key hardening).  All infrastructure is mocked through
-tests/conftest.py: no network, no external service, no timing dependency.
+M5, M6, the SSH host-key hardening and the JWT library hardening).  All
+infrastructure is mocked through tests/conftest.py: no network, no external
+service, no timing dependency.
 """
 
 import asyncio
@@ -288,6 +289,72 @@ class TestC3MCPAuthorization:
         assert mounts["/ai/actions"].require_admin is True
         assert isinstance(mounts["/ai"], MCPAuthMiddleware)
         assert mounts["/ai"].require_admin is False
+
+
+class TestMCPTransportSecurity:
+    """mcp >= 1.23 enables DNS-rebinding protection by default when FastMCP's
+    host is localhost (PYSEC-2026-1617) and then answers 421 to any request
+    whose Host header is not localhost.  These servers are mounted under the
+    public deployment hostname, so the SDK default would refuse every MCP call
+    in production; backend/mcp_server.py disables the host/origin check
+    explicitly because MCPAuthMiddleware already requires a Bearer token on
+    every request (the condition that makes rebinding exploitable).  Unlike
+    the echo-double tests above, these drive the REAL MCP apps -- session
+    managers, handshake and tool registry included -- through a public Host
+    header, so a SDK default that breaks the deployment fails here."""
+
+    async def _handshake(self, app, token, host="cd.example.com"):
+        """Run the MCP handshake against a real app; return (status, tool names)."""
+        import httpx
+        headers = {"Accept": "application/json, text/event-stream",
+                   "Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=f"http://{host}") as c:
+            init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": {"name": "security-test", "version": "0"}}}
+            r = await c.post("/mcp", json=init, headers=headers)
+            if r.status_code != 200:
+                return r.status_code, []
+            session_id = r.headers.get("mcp-session-id")
+            if session_id:
+                headers["Mcp-Session-Id"] = session_id
+            await c.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                         headers=headers)
+            r = await c.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list",
+                                           "params": {}}, headers=headers)
+            if r.status_code != 200:
+                return r.status_code, []
+            body = r.text
+            if "text/event-stream" in r.headers.get("content-type", ""):
+                body = next((line[5:].strip() for line in body.splitlines()
+                             if line.startswith("data:")), body)
+            tools = json.loads(body).get("result", {}).get("tools", [])
+            return r.status_code, [t["name"] for t in tools]
+
+    async def test_real_mcp_apps_serve_a_public_hostname(self, client):
+        from backend.mcp_auth import MCPAuthMiddleware
+        from backend.mcp_server import (get_mcp_actions_app, get_mcp_read_app,
+                                        mcp_actions, mcp_read)
+        read_app = MCPAuthMiddleware(get_mcp_read_app(), require_admin=False)
+        actions_app = MCPAuthMiddleware(get_mcp_actions_app(), require_admin=True)
+        secret = api_module.settings.auth.jwt_secret
+        admin = create_token("sec-tester", secret, 1, role="admin")
+        viewer = create_token("sec-tester", secret, 1, role="viewer")
+        async with mcp_read.session_manager.run(), mcp_actions.session_manager.run():
+            status, tools = await self._handshake(read_app, admin)
+            assert status == 200, "a public Host header must not be answered 421"
+            assert "list_stacks" in tools and "search_logs" in tools
+            status, tools = await self._handshake(actions_app, admin)
+            assert status == 200
+            assert "trigger_pipeline" in tools and "build_stack" in tools
+            # The authentication policy is unchanged by the transport settings.
+            status, _ = await self._handshake(read_app, None)
+            assert status == 401
+            status, _ = await self._handshake(actions_app, viewer)
+            assert status == 403
 
 
 # ===========================================================================
@@ -623,6 +690,63 @@ class TestM1TokenTransport:
         assert not pattern.match("/api/containers")
         assert not pattern.match("/api/stacks/actions/abc/logs")
         assert not pattern.match("/api/stacks/actions/abc/logs/stream/extra")
+
+
+# ===========================================================================
+# JWT library hardening - what the PyJWT upgrade in requirements.txt closes
+# ===========================================================================
+
+class TestSessionTokenHeaderValidation:
+    """RFC 7515 §4.1.11: a JWS whose `crit` header lists extensions the
+    verifier does not understand MUST be rejected.  PyJWT < 2.12 accepted such
+    tokens (PYSEC-2026-120, CVSS 7.5): a token could assert enforcement
+    semantics (MFA, token binding) that the verifier silently ignored, and a
+    gateway and a backend using different libraries would disagree on the
+    token's validity.  requirements.txt now floors PyJWT at 2.15; these tests
+    keep that floor load-bearing."""
+
+    @staticmethod
+    def _token_with_crit_header(secret: str) -> str:
+        """Assemble the token by hand: an attacker does not ask PyJWT to mint it."""
+        import hashlib
+        import hmac
+
+        def b64(raw: bytes) -> bytes:
+            return base64.urlsafe_b64encode(raw).rstrip(b"=")
+
+        now = int(datetime.now(timezone.utc).timestamp())
+        header = b64(json.dumps({
+            "alg": "HS256", "typ": "JWT",
+            "crit": ["x-custom-policy"], "x-custom-policy": "require-mfa",
+        }).encode())
+        payload = b64(json.dumps({
+            "sub": "sec-tester", "role": "admin", "auth": "local", "epoch": 0,
+            "iat": now, "exp": now + 3600,
+        }).encode())
+        signed = header + b"." + payload
+        signature = b64(hmac.new(secret.encode(), signed, hashlib.sha256).digest())
+        return (signed + b"." + signature).decode()
+
+    def test_a_crit_header_the_library_does_not_understand_is_refused(self):
+        from backend.auth import decode_token
+        secret = api_module.settings.auth.jwt_secret
+        with pytest.raises(jwt.PyJWTError):
+            decode_token(self._token_with_crit_header(secret), secret)
+
+    def test_a_crit_token_is_refused_end_to_end(self, client):
+        token = self._token_with_crit_header(api_module.settings.auth.jwt_secret)
+        resp = client.get("/api/containers",
+                          headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 401
+
+    def test_a_plain_token_still_decodes(self):
+        """The hardening must not reject legitimate tokens."""
+        from backend.auth import decode_token
+        secret = api_module.settings.auth.jwt_secret
+        token = create_token("sec-tester", secret, 1, role="admin")
+        payload = decode_token(token, secret)
+        assert payload["sub"] == "sec-tester"
+        assert payload["role"] == "admin"
 
 
 # ===========================================================================
