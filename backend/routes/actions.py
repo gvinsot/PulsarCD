@@ -21,7 +21,7 @@ from shared.clock import utcnow
 from .. import run_history
 from ..background_actions import BackgroundAction
 from ..pipeline_runner import _get_build_deployer, _set_pipeline
-from ..stack_actions import start_build, start_deploy, start_test
+from .. import stack_actions
 from .. import api
 
 logger = structlog.get_logger()
@@ -76,8 +76,8 @@ async def build_stack(
     deployer, host_name = await _get_build_deployer(repo_name)
 
     run_history.set_commit(commit)
-    action = start_build(deployer, host_name, repo_name, ssh_url, version,
-                         branch=branch, tag=tag, commit=commit, no_cache=no_cache)
+    action = stack_actions.start_build(deployer, host_name, repo_name, ssh_url, version,
+                                       branch=branch, tag=tag, commit=commit, no_cache=no_cache)
     return _started(action)
 
 
@@ -102,7 +102,7 @@ async def deploy_stack(
 
     deployer, host_name = api._get_deployer_and_host()
 
-    action = start_deploy(deployer, host_name, repo_name, ssh_url, version, tag=tag, qa=qa)
+    action = stack_actions.start_deploy(deployer, host_name, repo_name, ssh_url, version, tag=tag, qa=qa)
     return _started(action)
 
 
@@ -128,8 +128,8 @@ async def test_stack(
 
     # Use tag version if provided, otherwise keep previous version
     version = tag.lstrip('v') if tag else api.pipeline_state.get_legacy(repo_name).get("version", "")
-    action = start_test(deployer, host_name, repo_name, ssh_url, version,
-                        branch=branch, tag=tag, commit=commit)
+    action = stack_actions.start_test(deployer, host_name, repo_name, ssh_url, version,
+                                      branch=branch, tag=tag, commit=commit)
     return _started(action)
 
 

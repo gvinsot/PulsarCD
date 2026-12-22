@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import subprocess
 import sys
 import time
 from unittest.mock import AsyncMock, MagicMock
@@ -310,3 +311,9 @@ async def test_crashed_pipeline_stage_does_not_stay_running(stages, monkeypatch)
     assert actions["build"].status == "completed"
     assert actions["test"].status == "failed"
     assert actions["test"].output_lines == ["RuntimeError: boom"]
+
+
+@pytest.mark.parametrize("module", ["backend.stack_actions", "backend.pipeline_runner", "backend.main"])
+def test_modules_around_the_api_can_be_imported_first(module):
+    done = subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
