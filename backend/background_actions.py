@@ -5,8 +5,13 @@ state and lives in backend.api.
 """
 
 import asyncio
-from datetime import datetime
 from typing import Any, Dict, List, Optional
+
+from shared.clock import utcnow
+
+# Finished actions kept in memory with their whole output. Older ones are still
+# served from the persisted pipeline state and the run history.
+MAX_FINISHED_ACTIONS = 200
 
 
 class BackgroundAction:
@@ -21,7 +26,7 @@ class BackgroundAction:
         self._status = "running"  # running, completed, failed, cancelled
         self.output_lines: List[str] = []
         self.result: Optional[Dict[str, Any]] = None
-        self.started_at = datetime.utcnow()
+        self.started_at = utcnow()
         self.cancel_event = asyncio.Event()
         self.task: Optional[asyncio.Task] = None
         self.new_line_event = asyncio.Event()
@@ -41,3 +46,16 @@ class BackgroundAction:
     
     def get_output(self) -> str:
         return "\n".join(self.output_lines)
+
+
+def register_action(registry: Dict[str, BackgroundAction], action: BackgroundAction) -> None:
+    """Add ``action`` to ``registry``, dropping the oldest finished ones.
+
+    Running actions are never dropped: they are what cancellation, the build
+    host load count and the log streams look up.
+    """
+    registry[action.id] = action
+    # Dicts keep insertion order, so the first finished ones are the oldest.
+    finished = [key for key, known in registry.items() if known.status != "running"]
+    for key in finished[:max(0, len(finished) - MAX_FINISHED_ACTIONS)]:
+        del registry[key]

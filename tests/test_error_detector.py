@@ -6,6 +6,7 @@ from unittest import mock
 
 import pytest
 
+from shared.clock import utcnow
 from backend.error_detector import (
     ErrorPattern,
     RecurringErrorDetector,
@@ -222,7 +223,7 @@ class TestGetZvecFallback:
 
     def test_fallback_uses_text_hashing(self):
         """When zvec is unavailable, scan should use text_fingerprint fallback."""
-        d = _make_detector()
+        _make_detector()
         # Ensure zvec path returns None
         import backend.error_detector as ed
         ed._zvec = None
@@ -394,7 +395,7 @@ class TestRegistryPushCorrelation:
         assert await detector._filter_registry_push_probes([head], ts + timedelta(minutes=2)) == [head]
 
     async def test_split_collection_resolves_on_empty_next_scan(self):
-        ts = datetime.utcnow() - timedelta(seconds=1)
+        ts = utcnow() - timedelta(seconds=1)
         head = _registry_log(ts)
         detector = _registry_detector()
         detector._fetch_recent_errors = mock.AsyncMock(side_effect=[[head], []])
@@ -429,7 +430,7 @@ class TestRegistryPushCorrelation:
         assert detector._logstore.client.calls == []
 
     async def test_unrelated_errors_are_never_delayed(self):
-        now = datetime.utcnow()
+        now = utcnow()
         error = _err("app", "Database unavailable", now)
         detector = _registry_detector()
         assert await detector._filter_registry_push_probes([error], now) == [error]

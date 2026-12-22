@@ -4,6 +4,7 @@ from datetime import datetime
 
 import pytest
 
+from shared.clock import utcnow
 from backend.utils import (
     build_log_entry,
     detect_http_status,
@@ -171,9 +172,9 @@ class TestParseDockerTimestamp:
         assert ts.second == 0
 
     def test_invalid_returns_utcnow(self):
-        before = datetime.utcnow()
+        before = utcnow()
         ts = parse_docker_timestamp("not-a-timestamp")
-        after = datetime.utcnow()
+        after = utcnow()
         assert before <= ts <= after
 
 

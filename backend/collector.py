@@ -6,6 +6,9 @@ from typing import Dict, List, Optional
 
 import structlog
 
+from shared.clock import utcnow
+
+from .background_tasks import TaskSet
 from .config import Settings
 from .models import ContainerInfo, ContainerStatus
 from .log_store import LogStore
@@ -22,6 +25,7 @@ class Collector:
         self.logstore = logstore
         self.clients: Dict[str, HostClientProtocol] = {}
         self._running = False
+        self._tasks = TaskSet()
         # Store the timestamp of the LAST LOG received (not the fetch time)
         # This ensures we don't miss any logs between collections
         self._last_log_timestamp: Dict[str, datetime] = {}
@@ -81,19 +85,21 @@ class Collector:
 
         # Start collection tasks only if agents_only mode is disabled
         if not self.settings.collector.agents_only:
-            asyncio.create_task(self._log_collection_loop())
-            asyncio.create_task(self._metrics_collection_loop())
+            self._tasks.spawn(self._log_collection_loop())
+            self._tasks.spawn(self._metrics_collection_loop())
         else:
             logger.info("Backend collection disabled (agents_only=true) - agents handle logs/metrics")
 
         # Start node discovery refresh loop if auto-discovery is enabled
         if self._swarm_autodiscover_enabled:
-            asyncio.create_task(self._node_discovery_loop())
+            self._tasks.spawn(self._node_discovery_loop())
     
     async def stop(self):
         """Stop the collector."""
         self._running = False
-        
+        # The loops use the clients closed below, and sleep for up to 5 minutes
+        await self._tasks.cancel_all()
+
         # Close all client connections
         for client in self.clients.values():
             await client.close()
@@ -226,7 +232,7 @@ class Collector:
             
             # Cache containers
             self._containers_cache[host_name] = containers
-            self._containers_cache_time = datetime.utcnow()
+            self._containers_cache_time = utcnow()
             
             # Only collect logs from running containers
             running = [c for c in containers if c.status == ContainerStatus.RUNNING]
@@ -324,7 +330,7 @@ class Collector:
         cache_ttl = timedelta(seconds=10) if refresh else timedelta(seconds=30)
         if (
             self._containers_cache_time
-            and (datetime.utcnow() - self._containers_cache_time) < cache_ttl
+            and (utcnow() - self._containers_cache_time) < cache_ttl
             and self._containers_cache
         ):
             containers = []
@@ -334,7 +340,7 @@ class Collector:
 
         # Periodically rediscover swarm nodes (at most every 60 seconds)
         if refresh and self._swarm_autodiscover_enabled:
-            now = datetime.utcnow()
+            now = utcnow()
             if not hasattr(self, '_last_swarm_discover') or (now - self._last_swarm_discover) > timedelta(seconds=60):
                 await self._discover_swarm_nodes()
                 self._last_swarm_discover = now
@@ -393,7 +399,7 @@ class Collector:
                 tasks.append(self._fetch_and_cache_containers(host_name, client))
             await asyncio.gather(*tasks, return_exceptions=True)
 
-        self._containers_cache_time = datetime.utcnow()
+        self._containers_cache_time = utcnow()
 
         containers = []
         for host_containers in self._containers_cache.values():

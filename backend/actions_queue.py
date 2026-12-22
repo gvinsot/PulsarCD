@@ -45,6 +45,8 @@ from typing import Any, Dict, List, Optional
 import structlog
 from pydantic import BaseModel
 
+from shared.clock import utcnow
+
 from .durable_json import atomic_write_json
 
 logger = structlog.get_logger()
@@ -145,8 +147,8 @@ class ActionsQueue:
         """
         self._path = Path(path)
         self._load()
-        self._reconcile_after_restart(datetime.utcnow())
-        self._prune(datetime.utcnow())
+        self._reconcile_after_restart(utcnow())
+        self._prune(utcnow())
         self._save(force=True)
 
     def _load(self) -> None:
@@ -210,7 +212,7 @@ class ActionsQueue:
             return
         payload = {
             "version": _STORE_VERSION,
-            "saved_at": datetime.utcnow().isoformat(),
+            "saved_at": utcnow().isoformat(),
             "actions": [
                 a.model_dump(mode="json", exclude={"result"})
                 for a in self._actions.values()
@@ -257,7 +259,7 @@ class ActionsQueue:
     ) -> Action:
         """Create a new action for an agent."""
         async with self._lock:
-            now = datetime.utcnow()
+            now = utcnow()
             action = Action(
                 id=str(uuid.uuid4()),
                 agent_id=agent_id,
@@ -284,7 +286,7 @@ class ActionsQueue:
         """Get pending actions for an agent and mark them as in_progress."""
         async with self._lock:
             pending = []
-            now = datetime.utcnow()
+            now = utcnow()
             changed = False
 
             # Update agent last_seen on every poll (replaces heartbeat)
@@ -360,7 +362,7 @@ class ActionsQueue:
                             action_id=action_id, previous_status=action.status,
                             previous_reason=action.reason)
             action.status = ActionStatus.COMPLETED if success else ActionStatus.FAILED
-            action.completed_at = datetime.utcnow()
+            action.completed_at = utcnow()
             action.success = success
             action.result = output
             action.reason = None
@@ -415,7 +417,7 @@ class ActionsQueue:
         if not agent:
             return False
 
-        return datetime.utcnow() - agent.last_seen < timedelta(seconds=timeout_seconds)
+        return utcnow() - agent.last_seen < timedelta(seconds=timeout_seconds)
 
     async def cleanup_old_actions(self, max_age_seconds: Optional[int] = None):
         """Remove old completed/failed/expired actions.
@@ -428,7 +430,7 @@ class ActionsQueue:
             if max_age_seconds is not None:
                 self._retention = timedelta(seconds=max_age_seconds)
             try:
-                removed = self._prune(datetime.utcnow())
+                removed = self._prune(utcnow())
             finally:
                 self._retention = previous
             if removed:

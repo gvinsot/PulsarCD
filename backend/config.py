@@ -372,11 +372,6 @@ class PreviewConfig(BaseModel):
     max_active: int = Field(default=20, ge=1, le=500)
 
 
-class SwarmConfig(BaseModel):
-    """Swarm agent API configuration."""
-    secret_key: str = ""  # API key for swarm.methodinfo.fr (Bearer token)
-
-
 class Settings(BaseSettings):
     """Application settings."""
     app_name: str = "PulsarCD"
@@ -417,9 +412,6 @@ class Settings(BaseSettings):
 
     # MCP
     mcp: MCPConfig = MCPConfig()
-
-    # Swarm agent API (legacy, replaced by LLM agent)
-    swarm: SwarmConfig = SwarmConfig()
 
     # Per-branch preview environments
     previews: PreviewConfig = PreviewConfig()
@@ -622,9 +614,6 @@ def load_config() -> Settings:
         settings.mcp.enabled = False
     if not settings.mcp.api_key:
         settings.mcp.api_key = uuid.uuid4().hex
-
-    # Swarm agent API settings (legacy)
-    load_env(settings.swarm, "secret_key", "PULSARCD_SWARM__SECRET_KEY")
 
     # Data directory
     load_env(settings, "data_dir", "PULSARCD_DATA_DIR")

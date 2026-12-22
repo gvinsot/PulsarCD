@@ -49,6 +49,8 @@ async def _parse_mcp_response(resp) -> dict:
 import aiohttp
 import structlog
 
+from shared.clock import utcnow
+
 from .config_file import PulsarConfig, tool_denial_reason
 
 logger = structlog.get_logger()
@@ -487,7 +489,7 @@ class LLMAgent:
         """Record an agent action in history and persist to file."""
         entry = {
             "type": action_type,
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": utcnow().isoformat() + "Z",
             **kwargs,
         }
         self._history.append(entry)
@@ -502,7 +504,7 @@ class LLMAgent:
     def _report_system_error(self, category: str, error_type: str, error: str, **context) -> None:
         """Record a system-level error (LLM, MCP, infrastructure)."""
         entry = {
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": utcnow().isoformat() + "Z",
             "category": category,
             "error_type": error_type,
             "error": error[:1000],
@@ -537,7 +539,7 @@ class LLMAgent:
             "failure_handled", "recurring_handled", "recurring_cooldown",
             "recurring_detected",
         }
-        cutoff = (datetime.utcnow() - timedelta(hours=24)).isoformat() + "Z"
+        cutoff = (utcnow() - timedelta(hours=24)).isoformat() + "Z"
         relevant: List[Dict[str, Any]] = []
 
         for entry in reversed(self._history):
@@ -668,7 +670,7 @@ class LLMAgent:
 
     def _is_cooled_down(self, dedup_key: str) -> bool:
         """Check if a dedup key is within cooldown window."""
-        now = datetime.utcnow()
+        now = utcnow()
         last_sent = self._cooldown_map.get(dedup_key)
         if last_sent and (now - last_sent) < _NOTIFICATION_COOLDOWN:
             return True
@@ -1177,7 +1179,7 @@ class LLMAgent:
 
         try:
             result = await self._run_agent(system_prompt, user_message)
-            self._cooldown_map[dedup_key] = datetime.utcnow()
+            self._cooldown_map[dedup_key] = utcnow()
             self._record("failure_handled", stage=stage, repo=repo_name,
                          version=version, response=result[:2000] if result else "")
             logger.info("LLM agent handled failure",
@@ -1340,7 +1342,7 @@ class LLMAgent:
 
         try:
             result = await self._run_agent(system_prompt, user_message)
-            self._cooldown_map[dedup_key] = datetime.utcnow()
+            self._cooldown_map[dedup_key] = utcnow()
             self._record("recurring_handled", services=services_list,
                          projects=projects_list, label=stack_service_label,
                          count=pattern.count,

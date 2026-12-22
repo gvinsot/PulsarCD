@@ -3,14 +3,17 @@
 import asyncio
 import aiohttp
 import calendar
+import base64
 import json
 import re
-import subprocess
-from datetime import datetime
-from typing import Dict, List, Optional, Tuple, Any
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Tuple, Any
 from urllib.parse import quote, urlsplit
 
 import structlog
+
+from shared.clock import utcnow
 
 from .config import HostConfig
 from .models import (
@@ -18,6 +21,7 @@ from .models import (
     HostMetrics, LogEntry, ContainerAction
 )
 from . import utils
+from .local_shell import run_exec
 from .host_info import docker_host_info, swarm_host_info
 from .models import HostInfo
 
@@ -48,6 +52,71 @@ def traefik_routers_from_labels(labels: Dict[str, str]) -> Dict[str, str]:
         if match:
             routers[match.group(1)] = stack
     return routers
+
+
+_DOCKER_HUB_AUTH_KEY = "https://index.docker.io/v1/"
+
+
+def registry_auth_headers(image: str) -> Dict[str, str]:
+    """X-Registry-Auth header for ``image``, from `docker login`'s config.json.
+
+    The API counterpart of --with-registry-auth: workers pull with it. Without
+    stored credentials the header is left out, and Swarm keeps the ones the
+    service already has; sending an unusable one would overwrite them.
+    """
+    first_part, slash, _ = image.partition("/")
+    is_registry = bool(slash) and ("." in first_part or ":" in first_part or first_part == "localhost")
+    registry = first_part if is_registry else None
+    server = registry or _DOCKER_HUB_AUTH_KEY
+    try:
+        config = json.loads((Path.home() / ".docker" / "config.json").read_text(encoding="utf-8"))
+        auths = config.get("auths") or {}
+        entry = auths.get(server) or auths.get(f"https://{server}") or {}
+        if not entry.get("auth"):
+            logger.info("No registry auth found", registry=server)
+            return {}
+        username, separator, password = base64.b64decode(entry["auth"]).decode("utf-8").partition(":")
+        if not separator:
+            return {}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logger.warning("Could not read the registry credentials", registry=server, error=str(e))
+        return {}
+    payload = json.dumps({"username": username, "password": password, "serveraddress": server})
+    # The daemon decodes the header with the URL-safe alphabet only.
+    return {"X-Registry-Auth": base64.urlsafe_b64encode(payload.encode()).decode()}
+
+
+def iter_stream_frames(raw_data: bytes) -> Iterator[Tuple[str, str]]:
+    """Yield (stream name, text) for each frame of a multiplexed Docker stream.
+
+    Each frame is an 8-byte header, [stream type(1), 0, 0, 0, size(4)], and its
+    payload. Stops at the first incomplete frame, which is also what plain text
+    (a container with a TTY) looks like.
+    """
+    offset = 0
+    while offset + 8 <= len(raw_data):
+        size = int.from_bytes(raw_data[offset + 4:offset + 8], byteorder="big")
+        end = offset + 8 + size
+        if end > len(raw_data):
+            return
+        stream = "stderr" if raw_data[offset] == 2 else "stdout"
+        yield stream, raw_data[offset + 8:end].decode("utf-8", errors="replace")
+        offset = end
+
+
+def iter_log_lines(raw_data: bytes) -> Iterator[Tuple[str, str]]:
+    """Yield (stream name, line) for a Docker log response, multiplexed or plain."""
+    multiplexed = False
+    for stream, text in iter_stream_frames(raw_data):
+        multiplexed = True
+        if text.strip():
+            yield stream, text.strip()
+    if not multiplexed:
+        for line in raw_data.decode("utf-8", errors="replace").splitlines():
+            if line.strip():
+                yield "stdout", line.strip()
 
 
 class DockerAPIClient:
@@ -199,7 +268,7 @@ class DockerAPIClient:
 
                 # Parse created timestamp
                 created_ts = c.get("Created", 0)
-                created = datetime.fromtimestamp(created_ts) if created_ts else datetime.now()
+                created = datetime.fromtimestamp(created_ts, timezone.utc).replace(tzinfo=None) if created_ts else utcnow()
 
                 # Parse name (remove leading /)
                 names = c.get("Names", ["/unknown"])
@@ -307,7 +376,7 @@ class DockerAPIClient:
                 container_id=container_id,
                 container_name=container_name,
                 host=self.config.name,
-                timestamp=datetime.utcnow(),
+                timestamp=utcnow(),
                 cpu_percent=round(cpu_percent, 2),
                 memory_usage_mb=round(memory_usage, 2),
                 memory_limit_mb=round(memory_limit, 2),
@@ -381,7 +450,7 @@ class DockerAPIClient:
 
         return HostMetrics(
             host=self.config.name,
-            timestamp=datetime.utcnow(),
+            timestamp=utcnow(),
             cpu_percent=round(cpu_percent, 2),
             memory_total_mb=round(memory_total_mb, 2),
             memory_used_mb=round(memory_used_mb, 2),
@@ -396,44 +465,28 @@ class DockerAPIClient:
     
     async def _get_gpu_metrics(self) -> tuple:
         """Try to get GPU metrics using nvidia-smi or rocm-smi."""
-        # Try AMD GPU first (rocm-smi with CSV format - includes all info in one call)
-        try:
-            result = subprocess.run(
-                ["rocm-smi", "--showuse", "--showmeminfo", "vram", "--csv"],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            logger.debug("rocm-smi output", returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
-            if result.returncode == 0 and result.stdout.strip():
-                gpu_percent, gpu_mem_used, gpu_mem_total = utils.parse_rocm_smi_csv(result.stdout)
-                if gpu_percent is not None or gpu_mem_used is not None:
-                    return gpu_percent, gpu_mem_used, gpu_mem_total
-        except FileNotFoundError:
-            logger.debug("rocm-smi not found, trying nvidia-smi")
-        except subprocess.TimeoutExpired:
-            logger.warning("rocm-smi command timed out")
-        except Exception as e:
-            logger.warning("rocm-smi failed", error=str(e))
-        
-        # Fallback to NVIDIA GPU (nvidia-smi)
-        try:
-            result = subprocess.run(
-                ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            logger.debug("nvidia-smi output", returncode=result.returncode, stdout=result.stdout)
-            if result.returncode == 0 and result.stdout.strip():
-                return utils.parse_nvidia_smi_csv(result.stdout)
-        except FileNotFoundError:
-            logger.debug("nvidia-smi not found")
-        except subprocess.TimeoutExpired:
-            logger.warning("nvidia-smi command timed out")
-        except Exception as e:
-            logger.warning("nvidia-smi failed", error=str(e))
-        
+        # AMD first: the CSV format gives usage and VRAM in one call
+        probes = (
+            (("rocm-smi", "--showuse", "--showmeminfo", "vram", "--csv"), utils.parse_rocm_smi_csv),
+            (("nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total",
+              "--format=csv,noheader,nounits"), utils.parse_nvidia_smi_csv),
+        )
+        for command, parse in probes:
+            tool = command[0]
+            try:
+                code, stdout, stderr = await run_exec(*command, timeout=5)
+                logger.debug("GPU probe output", tool=tool, returncode=code, stdout=stdout, stderr=stderr)
+                if code == 0 and stdout.strip():
+                    usage, mem_used, mem_total = parse(stdout)
+                    if usage is not None or mem_used is not None:
+                        return usage, mem_used, mem_total
+            except FileNotFoundError:
+                logger.debug("GPU tool not found", tool=tool)
+            except asyncio.TimeoutError:
+                logger.warning("GPU tool timed out", tool=tool)
+            except Exception as e:
+                logger.warning("GPU tool failed", tool=tool, error=str(e))
+
         return None, None, None
     
     async def get_container_logs(
@@ -505,59 +558,18 @@ class DockerAPIClient:
     ) -> List[LogEntry]:
         """Parse Docker log stream format."""
         entries = []
-        offset = 0
-        
-        while offset < len(raw_data):
-            # Docker log format: [8 bytes header][payload]
-            # Header: [stream_type(1), 0, 0, 0, size(4)]
-            if offset + 8 > len(raw_data):
-                break
-                
-            header = raw_data[offset:offset + 8]
-            stream_type = header[0]  # 1=stdout, 2=stderr
-            size = int.from_bytes(header[4:8], byteorder='big')
-            
-            if offset + 8 + size > len(raw_data):
-                # Fallback: try parsing as plain text
-                break
-            
-            payload = raw_data[offset + 8:offset + 8 + size]
-            offset += 8 + size
-            
+        for stream, line in iter_log_lines(raw_data):
             try:
-                line = payload.decode('utf-8', errors='replace').strip()
-                if not line:
-                    continue
-                
                 entry = self._parse_log_line(
                     line, container_id, container_name,
-                    compose_project, compose_service,
-                    "stderr" if stream_type == 2 else "stdout"
+                    compose_project, compose_service, stream,
                 )
-                if entry:
-                    entries.append(entry)
-                    
             except Exception as e:
                 logger.debug("Failed to parse log line", error=str(e),
                              container=container_name, exc_info=True)
                 continue
-
-        # Fallback: if no entries parsed, try plain text parsing
-        if not entries and raw_data:
-            try:
-                text = raw_data.decode('utf-8', errors='replace')
-                for line in text.strip().split('\n'):
-                    if line.strip():
-                        entry = self._parse_log_line(
-                            line.strip(), container_id, container_name,
-                            compose_project, compose_service, "stdout"
-                        )
-                        if entry:
-                            entries.append(entry)
-            except Exception as e:
-                logger.debug("Failed to parse log lines (plaintext fallback)",
-                             error=str(e), container=container_name, exc_info=True)
-
+            if entry:
+                entries.append(entry)
         return entries
 
     def _parse_log_line(
@@ -648,21 +660,9 @@ class DockerAPIClient:
             current_force = task_template.get("ForceUpdate", 0)
             task_template["ForceUpdate"] = current_force + 1
             
-            # Build registry auth header so workers can re-pull if needed
-            # (same logic as update_service_image)
-            extra_headers = {}
-            try:
-                import os, base64
-                docker_config_path = os.path.expanduser("~/.docker/config.json")
-                if os.path.exists(docker_config_path):
-                    with open(docker_config_path, 'r') as _f:
-                        _cfg = json.load(_f)
-                    _auths = _cfg.get("auths", {})
-                    if _auths:
-                        _auth_payload = json.dumps({"auths": _auths}).encode()
-                        extra_headers["X-Registry-Auth"] = base64.b64encode(_auth_payload).decode()
-            except Exception as e:
-                logger.warning("Failed to build registry auth header", error=str(e))
+            # Workers may have to re-pull the image
+            extra_headers = registry_auth_headers(
+                task_template.get("ContainerSpec", {}).get("Image", ""))
 
             # Update the service
             request_kwargs = {"json": spec}
@@ -699,7 +699,6 @@ class DockerAPIClient:
         Returns:
             Tuple of (success, message)
         """
-        import base64
         safe_name = quote(service_name, safe='')
         
         # Strip leading 'v' from tag if present (GitHub tags are v1.0.5, Docker images are 1.0.5)
@@ -733,18 +732,7 @@ class DockerAPIClient:
                 logger.error("[DOCKER-CLIENT] No image configured", service=service_name)
                 return False, error_msg
             
-            # Parse image name and replace tag
-            # Handle formats: image:tag, image:tag@sha256:..., registry/image:tag
-            # Remove any digest suffix first
-            if "@sha256:" in current_image:
-                current_image = current_image.split("@sha256:")[0]
-            
-            # Split image name and tag
-            if ":" in current_image:
-                image_base = current_image.rsplit(":", 1)[0]
-            else:
-                image_base = current_image
-            
+            image_base = utils.split_image_repository(current_image)
             new_image = f"{image_base}:{new_tag}"
             container_spec["Image"] = new_image
             
@@ -755,62 +743,8 @@ class DockerAPIClient:
             task_template["ForceUpdate"] = current_force + 1
             logger.info("[DOCKER-CLIENT] Force update incremented", service=service_name, old_force=current_force, new_force=current_force + 1)
             
-            # Build registry auth header for private registries
-            # Docker expects base64-encoded JSON: {"username": "...", "password": "...", "serveraddress": "..."}
-            # For images already in the store, this propagates credentials to workers
-            headers = {}
-            
-            # Extract registry from image name
-            registry = None
-            if "/" in image_base:
-                first_part = image_base.split("/")[0]
-                # Check if it looks like a registry (contains '.' or ':' or is 'localhost')
-                if "." in first_part or ":" in first_part or first_part == "localhost":
-                    registry = first_part
-                    logger.info("[DOCKER-CLIENT] Detected registry", registry=registry)
-            
-            # Try to get registry auth from Docker's config.json
-            # This is what docker login stores and what --with-registry-auth uses
-            try:
-                import os
-                docker_config_path = os.path.expanduser("~/.docker/config.json")
-                if os.path.exists(docker_config_path):
-                    with open(docker_config_path, 'r') as f:
-                        docker_config = json.load(f)
-                    
-                    auths = docker_config.get("auths", {})
-                    auth_key = registry or "https://index.docker.io/v1/"
-                    
-                    # Try exact match first, then try with/without https://
-                    auth_entry = auths.get(auth_key) or auths.get(f"https://{registry}") or auths.get(registry)
-                    
-                    if auth_entry and auth_entry.get("auth"):
-                        # The "auth" field is already base64 encoded "user:password"
-                        auth_data = {
-                            "identitytoken": "",  # For OAuth tokens
-                            "registrytoken": ""   # For bearer tokens
-                        }
-                        
-                        # Decode the auth to get username and password
-                        try:
-                            decoded = base64.b64decode(auth_entry["auth"]).decode('utf-8')
-                            if ":" in decoded:
-                                username, password = decoded.split(":", 1)
-                                auth_data["username"] = username
-                                auth_data["password"] = password
-                                auth_data["serveraddress"] = registry or "https://index.docker.io/v1/"
-                                
-                                # Encode for X-Registry-Auth header
-                                auth_json = json.dumps(auth_data)
-                                headers["X-Registry-Auth"] = base64.b64encode(auth_json.encode()).decode()
-                                logger.info("[DOCKER-CLIENT] Registry auth added", registry=registry, username=username[:3] + "***")
-                        except Exception as e:
-                            logger.warning("[DOCKER-CLIENT] Failed to decode registry auth", error=str(e))
-                    else:
-                        logger.info("[DOCKER-CLIENT] No registry auth found for", registry=auth_key)
-            except Exception as e:
-                logger.warning("[DOCKER-CLIENT] Could not read Docker config", error=str(e))
-            
+            headers = registry_auth_headers(new_image)
+
             # Update the service
             logger.info("[DOCKER-CLIENT] Sending service update request", service=service_name, version=version, has_auth=bool(headers))
             
@@ -893,90 +827,16 @@ class DockerAPIClient:
             return []
     
     def _parse_service_logs(self, raw_data: bytes, service_name: str) -> List[Dict[str, Any]]:
-        """Parse Docker service log stream format.
-        
-        Service logs use the same multiplexed stream format as container logs:
-        [8 bytes header][payload] where header is [stream_type(1), 0, 0, 0, size(4)]
-        """
+        """Parse the log stream of a service, in the same format as a container's."""
         entries = []
-        offset = 0
-        
-        while offset < len(raw_data):
-            if offset + 8 > len(raw_data):
-                break
-            
-            header = raw_data[offset:offset + 8]
-            stream_type = header[0]  # 1=stdout, 2=stderr
-            size = int.from_bytes(header[4:8], byteorder='big')
-            
-            if offset + 8 + size > len(raw_data):
-                break
-            
-            payload = raw_data[offset + 8:offset + 8 + size]
-            offset += 8 + size
-            
-            try:
-                line = payload.decode('utf-8', errors='replace').strip()
-                if not line:
-                    continue
-                
-                # Parse timestamp if present (Docker adds timestamps)
-                timestamp = None
-                message = line
-                if len(line) > 30 and (line[4] == '-' or line[:4].isdigit()):
-                    # Try to extract ISO timestamp
-                    space_idx = line.find(' ')
-                    if space_idx > 20:
-                        try:
-                            timestamp = line[:space_idx]
-                            message = line[space_idx + 1:]
-                        except (ValueError, IndexError):
-                            timestamp = None
-                            message = line
-                
-                entry = {
-                    "timestamp": timestamp or datetime.utcnow().isoformat() + "Z",
-                    "message": message,
-                    "stream": "stderr" if stream_type == 2 else "stdout",
-                    "service": service_name,
-                }
-                entries.append(entry)
-                
-            except Exception as e:
-                logger.debug("Failed to parse service log line", error=str(e),
-                             service=service_name, exc_info=True)
-                continue
-
-        # Fallback: if no entries parsed with multiplexed format, try plain text
-        if not entries and raw_data:
-            try:
-                text = raw_data.decode('utf-8', errors='replace')
-                for line in text.strip().split('\n'):
-                    line = line.strip()
-                    if not line:
-                        continue
-
-                    timestamp = None
-                    message = line
-                    if len(line) > 30 and (line[4] == '-' or line[:4].isdigit()):
-                        space_idx = line.find(' ')
-                        if space_idx > 20:
-                            try:
-                                timestamp = line[:space_idx]
-                                message = line[space_idx + 1:]
-                            except (ValueError, IndexError):
-                                pass
-
-                    entries.append({
-                        "timestamp": timestamp or datetime.utcnow().isoformat() + "Z",
-                        "message": message,
-                        "stream": "stdout",
-                        "service": service_name,
-                    })
-            except Exception as e:
-                logger.debug("Failed to parse service log lines (plaintext fallback)",
-                             error=str(e), service=service_name, exc_info=True)
-
+        for stream, line in iter_log_lines(raw_data):
+            timestamp, message = utils.split_docker_timestamp(line)
+            entries.append({
+                "timestamp": timestamp or utcnow().isoformat() + "Z",
+                "message": message,
+                "stream": stream,
+                "service": service_name,
+            })
         return entries
 
     async def get_service_tasks(self, service_name: str) -> List[Dict[str, Any]]:
@@ -991,17 +851,13 @@ class DockerAPIClient:
         Returns:
             List of task info dicts with id, state, desired_state, error, node, timestamps
         """
-        import json as json_mod
-        filters = json_mod.dumps({"service": [service_name]})
+        filters = json.dumps({"service": [service_name]})
         data, status = await self._request("GET", f"/tasks?filters={quote(filters, safe='')}")
         
         if status != 200 or not data:
             return []
         
-        # Fetch nodes for hostname resolution
-        nodes = await self.get_swarm_nodes()
-        node_hostnames = {n["id"]: n["hostname"] for n in nodes}
-        # Also map full IDs
+        # Node IDs to hostnames
         nodes_raw, _ = await self._request("GET", "/nodes")
         full_node_map = {}
         if nodes_raw:
@@ -1041,42 +897,13 @@ class DockerAPIClient:
         Returns:
             Dict mapping stack_name -> list of service names
         """
-        # Docker API doesn't have stack endpoints, use subprocess
-        import subprocess
-        try:
-            result = subprocess.run(
-                ["docker", "stack", "ls", "--format", "{{.Name}}"],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-            
-            if result.returncode != 0:
-                return {}
-            
-            stacks = {}
-            for stack_name in result.stdout.strip().split('\n'):
-                stack_name = stack_name.strip()
-                if not stack_name:
-                    continue
-                
-                # Get services for this stack
-                services_result = subprocess.run(
-                    ["docker", "stack", "services", stack_name, "--format", "{{.Name}}"],
-                    capture_output=True,
-                    text=True,
-                    timeout=10
-                )
-                
-                if services_result.returncode == 0:
-                    services = [s.strip() for s in services_result.stdout.strip().split('\n') if s.strip()]
-                    stacks[stack_name] = services
-                else:
-                    stacks[stack_name] = []
-            
-            return stacks
-        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
-            return {}
+        # The API has no stack endpoint: a stack is the label its services share,
+        # which is also all `docker stack ls` looks at.
+        stacks: Dict[str, List[str]] = {}
+        for service in await self.get_swarm_services():
+            if service["stack"]:
+                stacks.setdefault(service["stack"], []).append(service["name"])
+        return stacks
 
     async def remove_stack(self, stack_name: str) -> Tuple[bool, str]:
         """Remove a Docker Swarm stack.
@@ -1089,24 +916,15 @@ class DockerAPIClient:
         Returns:
             Tuple of (success, message)
         """
-        import subprocess
         try:
-            result = subprocess.run(
-                ["docker", "stack", "rm", stack_name],
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
-            
-            if result.returncode == 0:
-                return True, f"Stack '{stack_name}' removed successfully"
-            else:
-                error = result.stderr.strip() or result.stdout.strip()
-                return False, f"Failed to remove stack '{stack_name}': {error}"
+            code, stdout, stderr = await run_exec("docker", "stack", "rm", stack_name, timeout=30)
         except FileNotFoundError:
             return False, "Docker CLI not available"
-        except subprocess.TimeoutExpired:
+        except asyncio.TimeoutError:
             return False, f"Timeout removing stack '{stack_name}'"
+        if code == 0:
+            return True, f"Stack '{stack_name}' removed successfully"
+        return False, f"Failed to remove stack '{stack_name}': {stderr.strip() or stdout.strip()}"
 
     async def exec_command(self, container_id: str, command: List[str]) -> Tuple[bool, str]:
         """Execute a command inside a container using Docker exec API.
@@ -1153,25 +971,9 @@ class DockerAPIClient:
                 if response.status != 200:
                     return False, f"Exec start failed with status {response.status}"
 
-                # Read the output - Docker sends multiplexed stream
+                # Docker sends a multiplexed stream
                 output = await response.read()
-
-                # Parse multiplexed stream (header: 8 bytes, then payload)
-                result = []
-                pos = 0
-                while pos < len(output):
-                    if pos + 8 > len(output):
-                        break
-                    # Header: 1 byte type, 3 bytes padding, 4 bytes size (big endian)
-                    size = int.from_bytes(output[pos+4:pos+8], 'big')
-                    pos += 8
-                    if pos + size > len(output):
-                        break
-                    chunk = output[pos:pos+size].decode('utf-8', errors='replace')
-                    result.append(chunk)
-                    pos += size
-
-                return True, ''.join(result)
+                return True, "".join(text for _, text in iter_stream_frames(output))
         except Exception as e:
             logger.error("Exec command failed", container_id=container_id, error=str(e))
             return False, str(e)
@@ -1461,9 +1263,9 @@ class DockerAPIClient:
                 # Parse created timestamp
                 created_str = task.get("created", "")
                 try:
-                    created = datetime.fromisoformat(created_str.replace("Z", "+00:00")[:26]) if created_str else datetime.utcnow()
+                    created = datetime.fromisoformat(created_str.replace("Z", "+00:00")[:26]) if created_str else utcnow()
                 except:
-                    created = datetime.utcnow()
+                    created = utcnow()
 
                 # Use stack as compose_project and service_name as compose_service
                 stack = task.get("stack", "")

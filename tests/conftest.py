@@ -77,7 +77,7 @@ def vlogs(tmp_path_factory):
 def _mock_settings():
     from backend.config import (
         AuthConfig, CollectorConfig, GitHubConfig,
-        MCPConfig, PreviewConfig, SwarmConfig, VictoriaLogsConfig,
+        MCPConfig, PreviewConfig, VictoriaLogsConfig,
     )
     s = MagicMock()
     s.auth = AuthConfig(
@@ -93,7 +93,6 @@ def _mock_settings():
     s.victorialogs = VictoriaLogsConfig(url="http://localhost:9428")
     s.collector = CollectorConfig()
     s.github = GitHubConfig()
-    s.swarm = SwarmConfig(secret_key="")
     s.mcp = MCPConfig(enabled=False)
     # A real field lets monkeypatch restore it between feature-toggle tests;
     # a lazily created MagicMock attribute can be deleted during teardown.

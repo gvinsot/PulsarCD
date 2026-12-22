@@ -5,15 +5,15 @@ Exposes PulsarCD functionality as MCP tools for AI agents via two servers:
 - mcp_actions: build/deploy tools mounted at /ai/actions/mcp
 """
 
-import asyncio
 import json
 import re
-import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
 import structlog
 from mcp.server.fastmcp import FastMCP
+
+from shared.clock import utcnow
 
 from . import run_history
 from .pipeline_state import CONVERGE_TIMEOUT_TRANSITIONS
@@ -93,6 +93,16 @@ _SHA_RE = re.compile(r"^[a-fA-F0-9]{7,40}$")
 
 _VALID_TRANSITIONS = ("version_to_build", "build_to_test", "test_to_deploy", "qa_to_deploy")
 _VALID_GATE_MODES = ("auto", "auto_with_success", "agent", "manual")
+
+
+def _started(action, version: str) -> str:
+    """Answer of the build, test and deploy tools: how to track the action."""
+    return json.dumps({
+        "action_id": action.id,
+        "action_type": action.action_type,
+        "repo": action.repo_name,
+        "version": version,
+    })
 
 
 async def _resolve_repo(repo_name: str, ssh_url: Optional[str] = None):
@@ -183,7 +193,8 @@ async def build_stack(
     commit: Optional[str] = None,
 ) -> str:
     """Build a stack image. Returns action_id for tracking."""
-    from .api import github_service, _background_actions, BackgroundAction, _set_pipeline, _notify_agent_failure
+    from .api import github_service
+    from .stack_actions import start_build
     run_history.set_trigger("mcp", actor="mcp", commit=commit)
 
     if not github_service or not github_service.is_configured():
@@ -221,52 +232,8 @@ async def build_stack(
 
     deployer, host_name = await _get_build_deployer(repo_name)
 
-    action_id = str(uuid.uuid4())[:8]
-    action = BackgroundAction(action_id, "build", repo_name)
-    action.host = host_name
-    _background_actions[action_id] = action
-
-    _set_pipeline(repo_name, "build", "running", version, build_id=action_id)
-
-    async def _run_build():
-        try:
-            result = await deployer.build(
-                repo_name,
-                ssh_url,
-                version,
-                branch=branch,
-                commit=commit,
-                output_callback=action.append_output,
-                cancel_event=action.cancel_event,
-            )
-            result["host"] = host_name
-            action.result = result
-            action.status = "completed" if result.get("success") else "failed"
-            if action.cancel_event.is_set():
-                action.status = "cancelled"
-            status = "success" if result.get("success") else "failed"
-            _set_pipeline(repo_name, "build", status, version, build_id=action_id, log_lines=action.output_lines)
-            if not result.get("success"):
-                await _notify_agent_failure("build", repo_name, version, result.get("output", ""))
-        except Exception as e:
-            action.status = "failed"
-            action.result = {
-                "success": False,
-                "output": str(e),
-                "action": "build",
-                "repo": repo_name,
-            }
-            action.append_output(str(e))
-            _set_pipeline(repo_name, "build", "failed", version, build_id=action_id, log_lines=action.output_lines)
-            await _notify_agent_failure("build", repo_name, version, str(e))
-
-    action.task = asyncio.create_task(_run_build())
-    return json.dumps({
-        "action_id": action_id,
-        "action_type": "build",
-        "repo": repo_name,
-        "version": version,
-    })
+    action = start_build(deployer, host_name, repo_name, ssh_url, version, branch=branch, commit=commit)
+    return _started(action, version)
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +259,8 @@ async def deploy_stack(
     ssh_url: Optional[str] = None,
 ) -> str:
     """Deploy a stack. Returns action_id for tracking."""
-    from .api import github_service, _background_actions, BackgroundAction, _set_pipeline, _notify_agent_failure, pipeline_state
+    from .api import github_service, pipeline_state
+    from .stack_actions import start_deploy
     run_history.set_trigger("mcp", actor="mcp")
 
     if not github_service or not github_service.is_configured():
@@ -328,87 +296,8 @@ async def deploy_stack(
 
     deployer, host_name = _get_deployer_and_host()
 
-    action_type = "qa-deploy" if qa else "deploy"
-    action_id = str(uuid.uuid4())[:8]
-    action = BackgroundAction(action_id, action_type, repo_name)
-    _background_actions[action_id] = action
-
-    deploy_version = tag.lstrip('v') if tag else version
-    prev_build_id = pipeline_state.get_legacy(repo_name).get("build_action_id") if not tag else None
-
-    # Mirrors POST /api/stacks/deploy: a QA deploy occupies the "qa" stage and
-    # must not claim the deploy slot, otherwise the UI shows production as
-    # updated while only the qa- stack moved.
-    pipeline_stage = "qa" if qa else "deploy"
-    if qa:
-        _set_pipeline(repo_name, pipeline_stage, "running", deploy_version,
-                      build_id=prev_build_id, qa_id=action_id)
-    else:
-        _set_pipeline(repo_name, pipeline_stage, "running", deploy_version,
-                      build_id=prev_build_id, deploy_id=action_id)
-
-    async def _run_deploy():
-        try:
-            from .deploy_rollback import deploy_stage_with_rollback
-            # Rolls back to the last good version if post-deploy verification fails
-            result = await deploy_stage_with_rollback(
-                deployer,
-                pipeline_state,
-                repo_name,
-                ssh_url,
-                version=version,
-                tag=tag,
-                qa=qa,
-                output_callback=action.append_output,
-                cancel_event=action.cancel_event,
-            )
-            result["host"] = host_name
-            action.result = result
-            action.status = "completed" if result.get("success") else "failed"
-            if action.cancel_event.is_set():
-                action.status = "cancelled"
-            if result.get("success"):
-                if qa:
-                    _set_pipeline(repo_name, "qa", "success", deploy_version,
-                                  qa_id=action_id, log_lines=action.output_lines)
-                    pipeline_state.record_gate(
-                        repo_name, "qa_to_deploy", False,
-                        "Manual transition — waiting for user approval after QA",
-                        version=deploy_version,
-                    )
-                    _set_pipeline(repo_name, "qa", "gate_rejected", deploy_version,
-                                  qa_id=action_id, log_lines=action.output_lines)
-                else:
-                    _set_pipeline(repo_name, "done", "success", deploy_version,
-                                  deploy_id=action_id, log_lines=action.output_lines)
-            else:
-                _set_pipeline(repo_name, pipeline_stage, "failed", deploy_version,
-                              deploy_id=None if qa else action_id,
-                              qa_id=action_id if qa else None,
-                              log_lines=action.output_lines)
-                await _notify_agent_failure(pipeline_stage, repo_name, deploy_version, result.get("output", ""))
-        except Exception as e:
-            action.status = "failed"
-            action.result = {
-                "success": False,
-                "output": str(e),
-                "action": action_type,
-                "repo": repo_name,
-            }
-            action.append_output(str(e))
-            _set_pipeline(repo_name, pipeline_stage, "failed", deploy_version,
-                          deploy_id=None if qa else action_id,
-                          qa_id=action_id if qa else None,
-                          log_lines=action.output_lines)
-            await _notify_agent_failure(pipeline_stage, repo_name, deploy_version, str(e))
-
-    action.task = asyncio.create_task(_run_deploy())
-    return json.dumps({
-        "action_id": action_id,
-        "action_type": action_type,
-        "repo": repo_name,
-        "version": deploy_version,
-    })
+    action = start_deploy(deployer, host_name, repo_name, ssh_url, version, tag=tag, qa=qa)
+    return _started(action, tag.lstrip("v") if tag else version)
 
 
 # ---------------------------------------------------------------------------
@@ -431,7 +320,8 @@ async def test_stack(
     ssh_url: Optional[str] = None,
 ) -> str:
     """Run tests for a stack. Returns action_id for tracking."""
-    from .api import github_service, _background_actions, BackgroundAction, _set_pipeline, _notify_agent_failure, pipeline_state
+    from .api import github_service, pipeline_state
+    from .stack_actions import start_test
     run_history.set_trigger("mcp", actor="mcp", commit=commit)
 
     if not github_service or not github_service.is_configured():
@@ -461,54 +351,10 @@ async def test_stack(
 
     deployer, host_name = await _get_build_deployer(repo_name)
 
-    action_id = str(uuid.uuid4())[:8]
-    action = BackgroundAction(action_id, "test", repo_name)
-    action.host = host_name
-    _background_actions[action_id] = action
-
     resolved_version = tag.lstrip('v') if tag else (version or pipeline_state.get_legacy(repo_name).get("version", ""))
-    _set_pipeline(repo_name, "test", "running", resolved_version, test_id=action_id)
-
-    async def _run_test():
-        try:
-            result = await deployer.test(
-                repo_name,
-                ssh_url,
-                branch=branch,
-                tag=tag,
-                commit=commit,
-                output_callback=action.append_output,
-                cancel_event=action.cancel_event,
-            )
-            result["host"] = host_name
-            action.result = result
-            action.status = "completed" if result.get("success") else "failed"
-            if action.cancel_event.is_set():
-                action.status = "cancelled"
-            status = "success" if result.get("success") else "failed"
-            _set_pipeline(repo_name, "test", status, resolved_version, test_id=action_id, log_lines=action.output_lines)
-            # A cancelled test is the operator's doing, not an incident to investigate.
-            if not result.get("success") and not action.cancel_event.is_set():
-                await _notify_agent_failure("test", repo_name, resolved_version, result.get("output", ""))
-        except Exception as e:
-            action.status = "failed"
-            action.result = {
-                "success": False,
-                "output": str(e),
-                "action": "test",
-                "repo": repo_name,
-            }
-            action.append_output(str(e))
-            _set_pipeline(repo_name, "test", "failed", resolved_version, test_id=action_id, log_lines=action.output_lines)
-            await _notify_agent_failure("test", repo_name, resolved_version, str(e))
-
-    action.task = asyncio.create_task(_run_test())
-    return json.dumps({
-        "action_id": action_id,
-        "action_type": "test",
-        "repo": repo_name,
-        "version": resolved_version,
-    })
+    action = start_test(deployer, host_name, repo_name, ssh_url, resolved_version,
+                        branch=branch, tag=tag, commit=commit)
+    return _started(action, resolved_version)
 
 
 # ---------------------------------------------------------------------------
@@ -800,7 +646,7 @@ async def get_action_status(action_id: str) -> str:
             "repo": action.repo_name,
             "status": action.status,
             "started_at": action.started_at.isoformat(),
-            "elapsed_seconds": (datetime.utcnow() - action.started_at).total_seconds(),
+            "elapsed_seconds": (utcnow() - action.started_at).total_seconds(),
             "output_lines": len(action.output_lines),
             "last_output": action.output_lines[-5:] if action.output_lines else [],
         }
@@ -948,7 +794,7 @@ async def list_actions(
             "repo": a.repo_name,
             "status": a.status,
             "started_at": a.started_at.isoformat(),
-            "elapsed_seconds": (datetime.utcnow() - a.started_at).total_seconds(),
+            "elapsed_seconds": (utcnow() - a.started_at).total_seconds(),
             "output_lines": len(a.output_lines),
         }
         for a in actions[:limit]

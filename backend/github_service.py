@@ -14,7 +14,10 @@ from datetime import datetime, timedelta
 import aiohttp
 import structlog
 
+from shared.clock import utcnow
+
 from .config import GitHubConfig
+from .local_shell import CANCELLED_LINE, run_shell_streaming
 from .buildkit_options import buildkit_env_prefix
 from .registry import normalize_registry_host, registry_env_prefix
 
@@ -646,20 +649,7 @@ class GitHubService:
                 else:
                     logger.debug("All tag dates served from cache", count=len(tags))
 
-            # Get branches to associate tags with branches
             branches = await self.get_repo_branches(owner, repo)
-            branch_shas = {b["sha"]: b["name"] for b in branches}
-
-            # Try to get commit info for each tag to find which branch it belongs to
-            # This is a simplified approach - we'll group tags by checking if they match branch tips
-            # or by extracting branch info from commit history
-            tags_by_branch = {"main": [], "other": []}
-
-            for tag in tags:
-                # For now, put all tags in a list - the frontend will display them
-                # In a more sophisticated implementation, we could trace the commit history
-                tags_by_branch["main"].append(tag)
-
             result = {
                 "tags": tags,
                 "branches": [b["name"] for b in branches],
@@ -769,7 +759,6 @@ class GitHubService:
             async with session.post(url, json=payload) as response:
                 self._handle_rate_limit(response.headers, response.status)
                 if response.status == 201:
-                    data = await response.json()
                     logger.info("Created tag", repo=f"{owner}/{repo}", tag=tag_name, sha=commit_sha[:7])
                     # Invalidate tags cache
                     keys_to_remove = [k for k in self._tags_cache if k.startswith(f"{owner}/{repo}/")]
@@ -1393,48 +1382,12 @@ class StackDeployer:
 
     async def _run_local_streaming(self, command: str, output_callback=None, cancel_event=None) -> tuple[bool, str]:
         """Run a command locally with streaming output support."""
-        from .config import wrap_command_for_user
-        proc = await asyncio.create_subprocess_shell(
-            wrap_command_for_user(command),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        
-        output_lines = []
-        try:
-            while True:
-                # Check cancellation
-                if cancel_event and cancel_event.is_set():
-                    proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=5)
-                    except asyncio.TimeoutError:
-                        proc.kill()
-                    return False, "\n".join(output_lines) + "\n[Cancelled by user]"
-                
-                try:
-                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    continue
-                
-                if not line:
-                    break
-                
-                decoded = line.decode('utf-8', errors='replace').rstrip('\n')
-                output_lines.append(decoded)
-                if output_callback:
-                    output_callback(decoded)
-            
-            await proc.wait()
-            return proc.returncode == 0, "\n".join(output_lines).strip()
-        except asyncio.CancelledError:
-            proc.terminate()
-            raise
+        return await run_shell_streaming(command, output_callback, cancel_event)
 
     async def _run_ssh_streaming(self, ssh_client, command: str, output_callback=None, cancel_event=None) -> tuple[bool, str]:
         """Run a command via SSH with streaming output support."""
         if cancel_event and cancel_event.is_set():
-            return False, "[Cancelled by user]"
+            return False, CANCELLED_LINE
         return await ssh_client.run_shell_command_streaming(command, output_callback, cancel_event)
 
     async def has_build_config(self, repo_name: str) -> bool:
@@ -1451,6 +1404,30 @@ class StackDeployer:
             f"grep -qE '^\\s+build:' {_shell_quote_path(compose_path)} 2>/dev/null && echo YES || echo NO"
         )
         return success and "YES" in output
+
+    async def _run_stage_script(self, result: Dict[str, Any], command: str, clone_msg: str,
+                                output_callback=None, cancel_event=None) -> None:
+        """Run a stage's script and store its outcome in ``result``.
+
+        The output starts with what cloning the repo printed.
+        """
+        if output_callback and clone_msg:
+            for line in clone_msg.split('\n'):
+                output_callback(line)
+        if cancel_event and cancel_event.is_set():
+            result["output"] = f"{clone_msg}\n{CANCELLED_LINE}"
+            return
+        success, output = await self._run_command(command, output_callback=output_callback, cancel_event=cancel_event)
+        result["success"] = success
+        result["output"] = f"{clone_msg}\n\n{output}" if clone_msg else output
+
+    @staticmethod
+    def _finish_stage(result: Dict[str, Any], start_time: datetime) -> Dict[str, Any]:
+        """Stamp the end time and duration on a stage result."""
+        end_time = utcnow()
+        result["completed_at"] = end_time.isoformat()
+        result["duration_seconds"] = (end_time - start_time).total_seconds()
+        return result
 
     async def build(self, repo_name: str, ssh_url: str, version: str = "1.0",
                    branch: str = None, tag: str = None, commit: str = None,
@@ -1471,7 +1448,7 @@ class StackDeployer:
         Returns:
             Dict with success status, output, and timing info
         """
-        start_time = datetime.utcnow()
+        start_time = utcnow()
         # Tag takes priority over branch for checkout
         checkout_ref = tag or branch
         result = {
@@ -1524,38 +1501,22 @@ class StackDeployer:
                 if commit:
                     build_cmd += f" {shlex.quote(commit)}"
                 else:
-                    build_cmd += f" \"\""
+                    build_cmd += ' ""'
             elif commit:
                 build_cmd += f" \"\" {shlex.quote(commit)}"
             else:
-                build_cmd += f" \"\" \"\""
+                build_cmd += ' "" ""'
             if no_cache:
                 build_cmd += " --no-cache"
 
-            if output_callback and clone_msg:
-                for line in clone_msg.split('\n'):
-                    output_callback(line)
-            
-            # Check cancellation before main build
-            if cancel_event and cancel_event.is_set():
-                result["output"] = clone_msg + "\n[Cancelled by user]"
-                return result
-
             logger.info("Running build", repo=repo_name, version=version, branch=branch, commit=commit)
-            success, output = await self._run_command(build_cmd, output_callback=output_callback, cancel_event=cancel_event)
-
-            result["success"] = success
-            result["output"] = f"{clone_msg}\n\n{output}" if clone_msg else output
+            await self._run_stage_script(result, build_cmd, clone_msg, output_callback, cancel_event)
 
         except Exception as e:
             result["output"] = str(e)
             logger.error("Build failed", repo=repo_name, error=str(e))
 
-        end_time = datetime.utcnow()
-        result["completed_at"] = end_time.isoformat()
-        result["duration_seconds"] = (end_time - start_time).total_seconds()
-
-        return result
+        return self._finish_stage(result, start_time)
 
     async def deploy(self, repo_name: str, ssh_url: str, version: str = "1.0",
                     tag: str = None, qa: bool = False,
@@ -1584,7 +1545,7 @@ class StackDeployer:
         Returns:
             Dict with success status, output, and timing info
         """
-        start_time = datetime.utcnow()
+        start_time = utcnow()
 
         # If tag is provided, extract version from it (e.g., v1.0.5 -> 1.0.5)
         deploy_version = tag if tag else version
@@ -1650,30 +1611,14 @@ class StackDeployer:
             if checkout_ref:
                 deploy_cmd += " " + shlex.quote(checkout_ref)
 
-            if output_callback and clone_msg:
-                for line in clone_msg.split('\n'):
-                    output_callback(line)
-
-            # Check cancellation before main deploy
-            if cancel_event and cancel_event.is_set():
-                result["output"] = clone_msg + "\n[Cancelled by user]"
-                return result
-
             logger.info("Running deploy", repo=repo_name, version=deploy_version, tag=tag, qa=qa)
-            success, output = await self._run_command(deploy_cmd, output_callback=output_callback, cancel_event=cancel_event)
-
-            result["success"] = success
-            result["output"] = f"{clone_msg}\n\n{output}" if clone_msg else output
+            await self._run_stage_script(result, deploy_cmd, clone_msg, output_callback, cancel_event)
 
         except Exception as e:
             result["output"] = str(e)
             logger.error("Deploy failed", repo=repo_name, error=str(e), qa=qa)
 
-        end_time = datetime.utcnow()
-        result["completed_at"] = end_time.isoformat()
-        result["duration_seconds"] = (end_time - start_time).total_seconds()
-
-        return result
+        return self._finish_stage(result, start_time)
 
     async def test(self, repo_name: str, ssh_url: str,
                    branch: str = None, tag: str = None, commit: str = None,
@@ -1692,7 +1637,7 @@ class StackDeployer:
         Returns:
             Dict with success status, output, and timing info
         """
-        start_time = datetime.utcnow()
+        start_time = utcnow()
         # Tag takes priority over branch for checkout
         checkout_ref = tag or branch
         result = {
@@ -1733,30 +1678,14 @@ class StackDeployer:
             elif commit:
                 test_cmd += f" \"\" {shlex.quote(commit)}"
 
-            if output_callback and clone_msg:
-                for line in clone_msg.split('\n'):
-                    output_callback(line)
-
-            # Check cancellation before running tests
-            if cancel_event and cancel_event.is_set():
-                result["output"] = clone_msg + "\n[Cancelled by user]"
-                return result
-
             logger.info("Running tests", repo=repo_name, branch=branch, commit=commit)
-            success, output = await self._run_command(test_cmd, output_callback=output_callback, cancel_event=cancel_event)
-
-            result["success"] = success
-            result["output"] = f"{clone_msg}\n\n{output}" if clone_msg else output
+            await self._run_stage_script(result, test_cmd, clone_msg, output_callback, cancel_event)
 
         except Exception as e:
             result["output"] = str(e)
             logger.error("Test failed", repo=repo_name, error=str(e))
 
-        end_time = datetime.utcnow()
-        result["completed_at"] = end_time.isoformat()
-        result["duration_seconds"] = (end_time - start_time).total_seconds()
-
-        return result
+        return self._finish_stage(result, start_time)
 
     async def get_env_file(self, repo_name: str, env: str = "prod") -> tuple[bool, str]:
         """Get the content of the .env file for a repository.

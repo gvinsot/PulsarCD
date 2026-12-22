@@ -6,10 +6,11 @@ PipelineStateManager) on the file the previous instance wrote.
 
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 
+from shared.clock import utcnow
 from backend.actions_queue import (
     REASON_EXPIRED,
     REASON_RESTART_EXPIRED,
@@ -106,7 +107,7 @@ class TestActionsQueuePersistence:
         action = _run(queue.create_action("agent-a", ActionType.EXEC, {"command": ["id"]}))
         # Age the stored action beyond the TTL, as if the backend was down a while.
         raw = json.loads(store.read_text(encoding="utf-8"))
-        raw["actions"][0]["created_at"] = (datetime.utcnow() - timedelta(seconds=120)).isoformat()
+        raw["actions"][0]["created_at"] = (utcnow() - timedelta(seconds=120)).isoformat()
         store.write_text(json.dumps(raw), encoding="utf-8")
 
         restarted = _restart(store, action_timeout_seconds=60)

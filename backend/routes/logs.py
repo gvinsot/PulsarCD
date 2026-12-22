@@ -12,6 +12,8 @@ from typing import Any, Dict, Optional
 import structlog
 from fastapi import APIRouter, HTTPException, Query
 
+from shared.clock import utcnow
+
 from ..models import (
     LogSearchQuery, LogSearchResult
 )
@@ -88,7 +90,7 @@ async def ai_search_logs(request: Dict[str, str]) -> Dict[str, Any]:
     start_time = None
     if params.get("time_range"):
         time_str = params["time_range"]
-        now = datetime.utcnow()
+        now = utcnow()
         if time_str.endswith("m"):
             minutes = int(time_str[:-1])
             start_time = now - timedelta(minutes=minutes)

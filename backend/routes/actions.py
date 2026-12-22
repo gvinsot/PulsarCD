@@ -10,24 +10,45 @@ backend/routes/__init__.py).
 import asyncio
 import json
 import re
-import traceback
-import uuid
-from datetime import datetime
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import structlog
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from ..deploy_rollback import deploy_stage_with_rollback
+from shared.clock import utcnow
+
 from .. import run_history
 from ..background_actions import BackgroundAction
-from ..pipeline_runner import _get_build_deployer, _notify_agent_failure, _set_pipeline
+from ..pipeline_runner import _get_build_deployer, _set_pipeline
+from ..stack_actions import start_build, start_deploy, start_test
 from .. import api
 
 logger = structlog.get_logger()
 
 router = APIRouter()
+
+
+def _started(action: BackgroundAction) -> Dict[str, Any]:
+    return {"action_id": action.id, "action_type": action.action_type, "repo": action.repo_name}
+
+
+async def _validate_refs(repo_name: str, ssh_url: str, branch: Optional[str], commit: Optional[str]) -> None:
+    """Refuse (400) a branch or commit that GitHub does not know."""
+    match = re.search(r'[:/]([^/]+)/[^/]+\.git$', ssh_url or "")
+    if not match:
+        return
+    owner = match.group(1)
+    if branch:
+        is_valid, error_msg = await api.github_service.validate_branch(owner, repo_name, branch)
+        if not is_valid:
+            raise HTTPException(status_code=400, detail=error_msg)
+    if commit:
+        if not re.match(r'^[a-fA-F0-9]{7,40}$', commit):
+            raise HTTPException(status_code=400, detail=f"Invalid commit hash format: '{commit}'. Expected 7-40 hexadecimal characters.")
+        is_valid, error_msg = await api.github_service.validate_commit(owner, repo_name, commit)
+        if not is_valid:
+            raise HTTPException(status_code=400, detail=error_msg)
 
 
 @router.post("/api/stacks/build")
@@ -44,71 +65,20 @@ async def build_stack(
     if not api.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
-    owner = None
-    if ssh_url:
-        match = re.search(r'[:/]([^/]+)/[^/]+\.git$', ssh_url)
-        if match:
-            owner = match.group(1)
-
     # If tag is provided, derive version from it
     if tag:
         if not re.match(r'^v?\d+(\.\d+){1,2}$', tag):
             raise HTTPException(status_code=400, detail=f"Invalid tag format: '{tag}'. Expected format: vX.X.X")
         version = tag.lstrip('v')
 
-    if branch and owner:
-        is_valid, error_msg = await api.github_service.validate_branch(owner, repo_name, branch)
-        if not is_valid:
-            raise HTTPException(status_code=400, detail=error_msg)
-
-    if commit and owner:
-        if not re.match(r'^[a-fA-F0-9]{7,40}$', commit):
-            raise HTTPException(status_code=400, detail=f"Invalid commit hash format: '{commit}'. Expected 7-40 hexadecimal characters.")
-        is_valid, error_msg = await api.github_service.validate_commit(owner, repo_name, commit)
-        if not is_valid:
-            raise HTTPException(status_code=400, detail=error_msg)
+    await _validate_refs(repo_name, ssh_url, branch, commit)
 
     deployer, host_name = await _get_build_deployer(repo_name)
 
-    # Create background action
-    action_id = str(uuid.uuid4())[:8]
-    action = BackgroundAction(action_id, "build", repo_name)
-    action.host = host_name
-    api._background_actions[action_id] = action
-
-    # Update pipeline state so all browsers see the build
     run_history.set_commit(commit)
-    _set_pipeline(repo_name, "build", "running", version, build_id=action_id)
-
-    async def _run_build():
-        try:
-            result = await deployer.build(
-                repo_name, ssh_url, version, branch=branch, tag=tag, commit=commit,
-                no_cache=no_cache,
-                output_callback=action.append_output,
-                cancel_event=action.cancel_event,
-            )
-            result["host"] = host_name
-            action.result = result
-            action.status = "completed" if result.get("success") else "failed"
-            if action.cancel_event.is_set():
-                action.status = "cancelled"
-            status = "success" if result.get("success") else "failed"
-            _set_pipeline(repo_name, "build", status, version, build_id=action_id, log_lines=action.output_lines)
-            if not result.get("success"):
-                await _notify_agent_failure("build", repo_name, version, result.get("output", ""))
-        except Exception as e:
-            error_detail = f"{type(e).__name__}: {e}"
-            logger.exception("Background build failed", repo=repo_name, error=str(e), traceback=traceback.format_exc())
-            action.status = "failed"
-            action.result = {"success": False, "output": error_detail, "action": "build", "repo": repo_name}
-            action.append_output(error_detail)
-            _set_pipeline(repo_name, "build", "failed", version, build_id=action_id, log_lines=action.output_lines)
-            await _notify_agent_failure("build", repo_name, version, error_detail)
-
-    action.task = asyncio.create_task(_run_build())
-
-    return {"action_id": action_id, "action_type": "build", "repo": repo_name}
+    action = start_build(deployer, host_name, repo_name, ssh_url, version,
+                         branch=branch, tag=tag, commit=commit, no_cache=no_cache)
+    return _started(action)
 
 
 @router.post("/api/stacks/deploy")
@@ -132,70 +102,8 @@ async def deploy_stack(
 
     deployer, host_name = api._get_deployer_and_host()
 
-    # Create background action
-    action_type = "qa-deploy" if qa else "deploy"
-    action_id = str(uuid.uuid4())[:8]
-    action = BackgroundAction(action_id, action_type, repo_name)
-    api._background_actions[action_id] = action
-
-    # Use the tag as display version when deploying a specific tag
-    deploy_version = tag.lstrip('v') if tag else version
-    # When deploying a specific tag (no prior build), clear build_action_id
-    prev_build_id = api.pipeline_state.get_legacy(repo_name).get("build_action_id") if not tag else None
-
-    pipeline_stage = "qa" if qa else "deploy"
-    if qa:
-        _set_pipeline(repo_name, pipeline_stage, "running", deploy_version, build_id=prev_build_id, qa_id=action_id)
-    else:
-        _set_pipeline(repo_name, pipeline_stage, "running", deploy_version, build_id=prev_build_id, deploy_id=action_id)
-
-    async def _run_deploy():
-        try:
-            # Rolls back to the last good version if post-deploy verification fails
-            result = await deploy_stage_with_rollback(
-                deployer, api.pipeline_state, repo_name, ssh_url, version=version, tag=tag, qa=qa,
-                output_callback=action.append_output,
-                cancel_event=action.cancel_event,
-            )
-            result["host"] = host_name
-            action.result = result
-            action.status = "completed" if result.get("success") else "failed"
-            if action.cancel_event.is_set():
-                action.status = "cancelled"
-            if result.get("success"):
-                if qa:
-                    # Mark QA success first so current_version is updated, then
-                    # apply the always-manual gate before production deploy.
-                    _set_pipeline(repo_name, "qa", "success", deploy_version,
-                                  qa_id=action_id, log_lines=action.output_lines)
-                    api.pipeline_state.record_gate(repo_name, "qa_to_deploy", False,
-                                               "Manual transition — waiting for user approval after QA",
-                                               version=deploy_version)
-                    _set_pipeline(repo_name, "qa", "gate_rejected", deploy_version,
-                                  qa_id=action_id, log_lines=action.output_lines)
-                else:
-                    _set_pipeline(repo_name, "done", "success", deploy_version, deploy_id=action_id, log_lines=action.output_lines)
-            else:
-                _set_pipeline(repo_name, pipeline_stage, "failed", deploy_version,
-                              deploy_id=None if qa else action_id,
-                              qa_id=action_id if qa else None,
-                              log_lines=action.output_lines)
-                await _notify_agent_failure(pipeline_stage, repo_name, deploy_version, result.get("output", ""))
-        except Exception as e:
-            error_detail = f"{type(e).__name__}: {e}"
-            logger.exception("Background deploy failed", repo=repo_name, error=str(e), traceback=traceback.format_exc())
-            action.status = "failed"
-            action.result = {"success": False, "output": error_detail, "action": action_type, "repo": repo_name}
-            action.append_output(error_detail)
-            _set_pipeline(repo_name, pipeline_stage, "failed", deploy_version,
-                          deploy_id=None if qa else action_id,
-                          qa_id=action_id if qa else None,
-                          log_lines=action.output_lines)
-            await _notify_agent_failure(pipeline_stage, repo_name, deploy_version, error_detail)
-
-    action.task = asyncio.create_task(_run_deploy())
-
-    return {"action_id": action_id, "action_type": action_type, "repo": repo_name}
+    action = start_deploy(deployer, host_name, repo_name, ssh_url, version, tag=tag, qa=qa)
+    return _started(action)
 
 
 @router.post("/api/stacks/test")
@@ -210,71 +118,19 @@ async def test_stack(
     if not api.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
-    owner = None
-    if ssh_url:
-        match = re.search(r'[:/]([^/]+)/[^/]+\.git$', ssh_url)
-        if match:
-            owner = match.group(1)
-
-    if branch and owner:
-        is_valid, error_msg = await api.github_service.validate_branch(owner, repo_name, branch)
-        if not is_valid:
-            raise HTTPException(status_code=400, detail=error_msg)
-
-    if tag and owner:
+    if tag:
         if not re.match(r'^v?\d+(\.\d+){1,2}$', tag):
             raise HTTPException(status_code=400, detail=f"Invalid tag format: '{tag}'. Expected format: vX.X.X")
 
-    if commit and owner:
-        if not re.match(r'^[a-fA-F0-9]{7,40}$', commit):
-            raise HTTPException(status_code=400, detail=f"Invalid commit hash format: '{commit}'. Expected 7-40 hexadecimal characters.")
-        is_valid, error_msg = await api.github_service.validate_commit(owner, repo_name, commit)
-        if not is_valid:
-            raise HTTPException(status_code=400, detail=error_msg)
+    await _validate_refs(repo_name, ssh_url, branch, commit)
 
     deployer, host_name = await _get_build_deployer(repo_name)
 
-    # Create background action
-    action_id = str(uuid.uuid4())[:8]
-    action = BackgroundAction(action_id, "test", repo_name)
-    action.host = host_name
-    api._background_actions[action_id] = action
-
     # Use tag version if provided, otherwise keep previous version
     version = tag.lstrip('v') if tag else api.pipeline_state.get_legacy(repo_name).get("version", "")
-
-    # Update pipeline state
-    _set_pipeline(repo_name, "test", "running", version, test_id=action_id)
-
-    async def _run_test():
-        try:
-            result = await deployer.test(
-                repo_name, ssh_url, branch=branch, tag=tag, commit=commit,
-                output_callback=action.append_output,
-                cancel_event=action.cancel_event,
-            )
-            result["host"] = host_name
-            action.result = result
-            action.status = "completed" if result.get("success") else "failed"
-            if action.cancel_event.is_set():
-                action.status = "cancelled"
-            status = "success" if result.get("success") else "failed"
-            _set_pipeline(repo_name, "test", status, version, test_id=action_id, log_lines=action.output_lines)
-            # A cancelled test is the operator's doing, not an incident to investigate.
-            if not result.get("success") and not action.cancel_event.is_set():
-                await _notify_agent_failure("test", repo_name, version, result.get("output", ""))
-        except Exception as e:
-            error_detail = f"{type(e).__name__}: {e}"
-            logger.exception("Background test failed", repo=repo_name, error=str(e), traceback=traceback.format_exc())
-            action.status = "failed"
-            action.result = {"success": False, "output": error_detail, "action": "test", "repo": repo_name}
-            action.append_output(error_detail)
-            _set_pipeline(repo_name, "test", "failed", version, test_id=action_id, log_lines=action.output_lines)
-            await _notify_agent_failure("test", repo_name, version, error_detail)
-
-    action.task = asyncio.create_task(_run_test())
-
-    return {"action_id": action_id, "action_type": "test", "repo": repo_name}
+    action = start_test(deployer, host_name, repo_name, ssh_url, version,
+                        branch=branch, tag=tag, commit=commit)
+    return _started(action)
 
 
 @router.get("/api/stacks/actions/{action_id}/status")
@@ -288,7 +144,7 @@ async def get_action_status(action_id: str) -> Dict[str, Any]:
             "repo": action.repo_name,
             "status": action.status,
             "started_at": action.started_at.isoformat(),
-            "elapsed_seconds": (datetime.utcnow() - action.started_at).total_seconds(),
+            "elapsed_seconds": (utcnow() - action.started_at).total_seconds(),
         }
         if action.result:
             response["result"] = action.result
@@ -445,7 +301,8 @@ async def cancel_action(action_id: str) -> Dict[str, Any]:
     
     # Wait briefly for the task to acknowledge cancellation
     try:
-        await asyncio.wait_for(asyncio.shield(action.task), timeout=5)
+        if action.task is not None:
+            await asyncio.wait_for(asyncio.shield(action.task), timeout=5)
     except (asyncio.TimeoutError, asyncio.CancelledError):
         pass
     except Exception as e:
@@ -455,22 +312,10 @@ async def cancel_action(action_id: str) -> Dict[str, Any]:
     if action.status == "running":
         action.status = "cancelled"
 
-    # Update pipeline state so UI reflects cancellation immediately
-    kwargs = {}
+    # Update pipeline state so UI reflects cancellation immediately.
     # A QA deployment runs as a "qa-deploy" action but is the "qa" pipeline stage.
     stage = "qa" if action.action_type == "qa-deploy" else action.action_type
-    if stage == "build":
-        kwargs["build_id"] = action_id
-    elif stage == "test":
-        kwargs["test_id"] = action_id
-    elif stage == "qa":
-        kwargs["qa_id"] = action_id
-    elif stage == "deploy":
-        kwargs["deploy_id"] = action_id
-    elif action.action_type == "qa-deploy":
-        kwargs["qa_id"] = action_id
-    # A QA deploy action runs the pipeline's "qa" stage
-    stage = "qa" if action.action_type == "qa-deploy" else action.action_type
+    kwargs = {f"{stage}_id": action_id} if stage in ("build", "test", "qa", "deploy") else {}
     _set_pipeline(
         action.repo_name,
         stage,

@@ -5,6 +5,8 @@ from datetime import datetime
 
 import structlog
 
+from shared.clock import utcnow
+
 from .config import HostConfig
 from .models import (
     ContainerInfo, ContainerStats, ContainerAction,
@@ -121,9 +123,9 @@ class SwarmProxyClient:
                 # Parse created timestamp
                 created_str = task.get("created", "")
                 try:
-                    created = datetime.fromisoformat(created_str.replace("Z", "+00:00")[:26]) if created_str else datetime.now()
-                except:
-                    created = datetime.now()
+                    created = datetime.fromisoformat(created_str.replace("Z", "+00:00")[:26]) if created_str else utcnow()
+                except ValueError:
+                    created = utcnow()
 
                 # Use stack as compose_project
                 stack = task.get("stack", "")
@@ -174,7 +176,7 @@ class SwarmProxyClient:
         # Container stats won't work for remote nodes, so return empty metrics
         return HostMetrics(
             host=self._node_hostname,
-            timestamp=datetime.utcnow(),
+            timestamp=utcnow(),
             cpu_percent=0,  # Not available for remote Swarm nodes
             memory_total_mb=0,
             memory_used_mb=0,
@@ -241,7 +243,7 @@ class SwarmProxyClient:
         """
         logger.info("[SWARM-PROXY] update_service_image delegating to manager", 
                    service=service_name, tag=new_tag, 
-                   manager=getattr(self._manager, 'config', {}).get('name', 'unknown'))
+                   manager=self._manager.config.name)
         result = await self._manager.update_service_image(service_name, new_tag)
         logger.info("[SWARM-PROXY] update_service_image result", 
                    service=service_name, success=result[0], message=result[1][:200] if result[1] else '')

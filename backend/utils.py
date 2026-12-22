@@ -30,6 +30,24 @@ from shared.gpu_utils import (  # noqa: F401
 
 # ============== Backend-only helpers ==============
 
+def split_image_repository(image: str) -> str:
+    """Image reference without its tag and digest.
+
+    A colon only separates a tag after the last slash: in
+    ``registry:5000/app`` it introduces the registry's port.
+    """
+    prefix, slash, name = image.split("@", 1)[0].rpartition("/")
+    return f"{prefix}{slash}{name.split(':', 1)[0]}"
+
+
+def split_docker_timestamp(line: str) -> Tuple[Optional[str], str]:
+    """Split the timestamp Docker prepends to a log line from its message."""
+    timestamp, _, message = line.partition(" ")
+    if DOCKER_TIMESTAMP_PATTERN.match(f"{timestamp} "):
+        return timestamp, message
+    return None, line
+
+
 def parse_memory_string(mem_str: str) -> Tuple[float, float]:
     """Parse memory usage string like '100MiB / 1GiB'.
 

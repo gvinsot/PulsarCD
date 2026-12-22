@@ -12,12 +12,15 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import asyncssh
 import structlog
 
+from shared.clock import utcnow
+
 from .config import HostConfig
 from .models import (
     ContainerInfo, ContainerStats, ContainerStatus, 
     HostMetrics, LogEntry, ContainerAction
 )
 from . import utils
+from .local_shell import CANCELLED_LINE, run_shell_streaming
 from .host_info import SSH_HOST_INFO_COMMAND, parse_ssh_host_info
 from .models import HostInfo
 
@@ -346,6 +349,9 @@ class SSHClient:
         stderr is merged into stdout. If cancel_event is set the process is
         terminated. Returns (success, output).
         """
+        if self._is_local:
+            return await run_shell_streaming(command, output_callback, cancel_event)
+
         lines: List[str] = []
 
         def emit(line: str):
@@ -353,41 +359,17 @@ class SSHClient:
             if output_callback:
                 output_callback(line)
 
-        if self._is_local:
-            from .config import wrap_command_for_user
-            proc = await asyncio.create_subprocess_shell(
-                wrap_command_for_user(command),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            reader = proc.stdout
-
-            def terminate():
-                proc.terminate()
-
-            async def finish():
-                await proc.wait()
-                return proc.returncode or 0
-        else:
-            conn = await self.connect()
-            proc = await conn.create_process(command, stderr=asyncssh.STDOUT)
-            reader = proc.stdout
-
-            def terminate():
-                proc.terminate()
-
-            async def finish():
-                await proc.wait(check=False)
-                return proc.exit_status or 0
+        conn = await self.connect()
+        proc = await conn.create_process(command, stderr=asyncssh.STDOUT)
 
         try:
             while True:
                 if cancel_event and cancel_event.is_set():
-                    terminate()
-                    emit("[Cancelled by user]")
+                    proc.terminate()
+                    emit(CANCELLED_LINE)
                     return False, "\n".join(lines)
                 try:
-                    raw = await asyncio.wait_for(reader.readline(), timeout=1.0)
+                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=1.0)
                 except asyncio.TimeoutError:
                     continue
                 if not raw:
@@ -395,10 +377,10 @@ class SSHClient:
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
                 emit(raw.rstrip("\r\n"))
-            exit_code = await finish()
-            return exit_code == 0, "\n".join(lines).strip()
+            await proc.wait(check=False)
+            return (proc.exit_status or 0) == 0, "\n".join(lines).strip()
         except asyncio.CancelledError:
-            terminate()
+            proc.terminate()
             raise
 
     async def _run_local_command(self, command: str) -> Tuple[str, str, int]:
@@ -535,7 +517,7 @@ class SSHClient:
                 container_id=container_id,
                 container_name=container_name,
                 host=self.config.name,
-                timestamp=datetime.utcnow(),
+                timestamp=utcnow(),
                 cpu_percent=cpu_percent,
                 memory_usage_mb=mem_usage,
                 memory_limit_mb=mem_limit,
@@ -624,7 +606,7 @@ class SSHClient:
 
         return HostMetrics(
             host=self.config.name,
-            timestamp=datetime.utcnow(),
+            timestamp=utcnow(),
             cpu_percent=cpu_percent,
             memory_total_mb=mem_total,
             memory_used_mb=mem_used,
@@ -774,7 +756,7 @@ class SSHClient:
                 continue
             
             # Get services for this stack
-            services_cmd = f"docker stack services {shlex.quote(stack_name)} --format '{{.Name}}'"
+            services_cmd = f"docker stack services {shlex.quote(stack_name)} --format '{{{{.Name}}}}'"
             services_out, _, services_code = await self.run_command(services_cmd)
             
             if services_code == 0:
@@ -896,16 +878,7 @@ class SSHClient:
         
         logger.info("[SSH-CLIENT] Current image", current_image=current_image)
         
-        # Remove digest if present (format: image:tag@sha256:...)
-        if "@sha256:" in current_image:
-            current_image = current_image.split("@sha256:")[0]
-        
-        # Get base image name without tag
-        if ":" in current_image:
-            image_base = current_image.rsplit(":", 1)[0]
-        else:
-            image_base = current_image
-        
+        image_base = utils.split_image_repository(current_image)
         new_image = f"{image_base}:{new_tag}"
         logger.info("[SSH-CLIENT] Updating to new image", image_base=image_base, new_tag=new_tag, new_image=new_image)
         
@@ -990,39 +963,14 @@ class SSHClient:
         for line in stdout.split('\n'):
             if not line.strip():
                 continue
-            # Parse timestamp and message
             # Format: service_name.1.xxx@node | 2024-01-01T00:00:00.123456789Z message
-            try:
-                if '|' in line:
-                    prefix, rest = line.split('|', 1)
-                    rest = rest.strip()
-                    if rest and rest[0].isdigit():
-                        ts_end = rest.find(' ')
-                        if ts_end > 0:
-                            timestamp = rest[:ts_end]
-                            message = rest[ts_end+1:]
-                        else:
-                            timestamp = None
-                            message = rest
-                    else:
-                        timestamp = None
-                        message = rest
-                else:
-                    timestamp = None
-                    message = line
-                
-                logs.append({
-                    "timestamp": timestamp,
-                    "message": message,
-                    "service": service_name,
-                    "stream": "stdout",
-                })
-            except Exception:
-                logs.append({
-                    "timestamp": None,
-                    "message": line,
-                    "service": service_name,
-                    "stream": "stdout",
-                })
-        
+            _, separator, rest = line.partition('|')
+            timestamp, message = utils.split_docker_timestamp(rest.strip() if separator else line)
+            logs.append({
+                "timestamp": timestamp,
+                "message": message,
+                "service": service_name,
+                "stream": "stdout",
+            })
+
         return logs

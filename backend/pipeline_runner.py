@@ -29,9 +29,13 @@ from .github_service import StackDeployer
 from .pipeline_state import _UNSET
 from .deploy_rollback import deploy_stage_with_rollback
 from . import run_history
-from .background_actions import BackgroundAction
+from .background_actions import BackgroundAction, register_action
+from .background_tasks import TaskSet
 
 logger = structlog.get_logger()
+
+# Running pipelines: the event loop alone would not keep them alive.
+_pipeline_tasks = TaskSet()
 
 
 async def _notify_agent_failure(stage: str, repo_name: str, version: str, error_output: str):
@@ -199,6 +203,67 @@ def _extract_version_from_output(lines: list) -> Optional[str]:
     return None
 
 
+def _start_stage_action(action_type: str, repo_name: str, host: Optional[str] = None) -> BackgroundAction:
+    """Register the action of one pipeline stage, run by the current task."""
+    action = BackgroundAction(str(uuid.uuid4())[:8], action_type, repo_name)
+    action.host = host
+    action.task = asyncio.current_task()
+    register_action(api._background_actions, action)
+    return action
+
+
+def _finish_stage_action(action: BackgroundAction, result: dict, host: str) -> bool:
+    """Record a stage result on its action; True when the chain may go on.
+
+    A stage cancelled while it was succeeding still stops the pipeline. The
+    production deploy has nothing left to stop: once it succeeded, that version
+    is live and must be recorded as such.
+    """
+    cancelled = action.cancel_event.is_set() and not (
+        action.action_type == "deploy" and result.get("success"))
+    if cancelled:
+        result["success"] = False
+    result["host"] = host
+    result["auto_triggered"] = True
+    action.result = result
+    success = bool(result.get("success"))
+    action.status = "cancelled" if cancelled else ("completed" if success else "failed")
+    return success
+
+
+async def _notify_stage_failure(stage: str, action: BackgroundAction, version: Optional[str]) -> None:
+    """Report a failed stage, unless an operator cancelled it: not an incident."""
+    if not action.cancel_event.is_set():
+        await _notify_agent_failure(stage, action.repo_name, version or "",
+                                    (action.result or {}).get("output", ""))
+
+
+async def _passes_gate(transition: str, repo_name: str, version: Optional[str], output: str,
+                       default_mode: str = "auto_with_success",
+                       manual_reason: str = "Manual transition — waiting for user approval") -> bool:
+    """Whether a pipeline may cross ``transition`` after a successful stage.
+
+    "auto" and "auto_with_success" always pass; the decision of the other
+    modes ("manual", "agent") is recorded in the pipeline state.
+    """
+    config = api.pipeline_state.get_transition_config(repo_name, transition)
+    mode = config.get("mode", default_mode) if config else default_mode
+    if mode == "manual":
+        approved, reason = False, manual_reason
+    elif mode == "agent":
+        if api.llm_agent:
+            approved, reason = await api.llm_agent.evaluate_gate(
+                transition, repo_name, version or "", output)
+        else:
+            approved, reason = False, "Agent gate unavailable: no LLM configured"
+    else:
+        return True
+    api.pipeline_state.record_gate(repo_name, transition, approved, reason, version=version)
+    logger.info("Pipeline gate evaluated", repo=repo_name, transition=transition, mode=mode,
+                approved=approved, reason=(reason or "")[:200])
+    return approved
+
+
 async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, tag: str = None) -> bool:
     """Trigger a full pipeline: build → test → deploy.
 
@@ -269,10 +334,8 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
 
             # ── Step 1: Build (skip if no build: in compose) ──
             if buildable:
-                build_id = str(uuid.uuid4())[:8]
-                build_action = BackgroundAction(build_id, "build", repo_name)
-                build_action.host = build_host
-                api._background_actions[build_id] = build_action
+                build_action = _start_stage_action("build", repo_name, build_host)
+                build_id = build_action.id
                 api.pipeline_state.get_or_create(repo_name).stages["build"].action_id = build_id
 
                 logger.info("Pipeline: starting build", repo=repo_name, action_id=build_id,
@@ -283,14 +346,9 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
                     output_callback=build_action.append_output,
                     cancel_event=build_action.cancel_event,
                 )
-                result["host"] = build_host
-                result["auto_triggered"] = True
-                build_action.result = result
-                build_action.status = "completed" if result.get("success") else "failed"
-
-                if not result.get("success"):
+                if not _finish_stage_action(build_action, result, build_host):
                     _set_pipeline(repo_name, "build", "failed", version, build_id=build_id, test_id=None, deploy_id=None, log_lines=build_action.output_lines)
-                    await _notify_agent_failure("build", repo_name, version or "", result.get("output", ""))
+                    await _notify_stage_failure("build", build_action, version)
                     return
 
                 # Extract version from build output, or use provided version
@@ -304,43 +362,16 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
                 logger.info("Pipeline: build succeeded", repo=repo_name, version=built_version)
 
                 # ── Gate: Build → Test ──
-                _bt_cfg = api.pipeline_state.get_transition_config(repo_name, "build_to_test")
-                _bt_mode = _bt_cfg.get("mode", "auto_with_success") if _bt_cfg else "auto_with_success"
-                if _bt_mode == "manual":
-                    logger.info("Pipeline: build→test manual gate, stopping", repo=repo_name)
-                    api.pipeline_state.record_gate(repo_name, "build_to_test", False, "Manual transition — waiting for user approval", version=built_version)
+                if not await _passes_gate("build_to_test", repo_name, built_version, result.get("output", "")):
                     _set_pipeline(repo_name, "build", "gate_rejected", built_version,
                                   build_id=build_id, test_id=None, deploy_id=None, log_lines=build_action.output_lines)
                     return
-                elif _bt_mode == "agent":
-                    if api.llm_agent:
-                        approved, reason = await api.llm_agent.evaluate_gate(
-                            "build_to_test", repo_name, built_version or "",
-                            result.get("output", "")
-                        )
-                        api.pipeline_state.record_gate(repo_name, "build_to_test", approved, reason, version=built_version)
-                        if not approved:
-                            logger.warning("Pipeline: gate build→test REJECTED",
-                                           repo=repo_name, reason=reason[:200])
-                            _set_pipeline(repo_name, "build", "gate_rejected", built_version,
-                                          build_id=build_id, test_id=None, deploy_id=None, log_lines=build_action.output_lines)
-                            return
-                        logger.info("Pipeline: gate build→test approved", repo=repo_name, reason=reason[:100])
-                    else:
-                        api.pipeline_state.record_gate(repo_name, "build_to_test", False, "Agent gate unavailable: no LLM configured", version=built_version)
-                        _set_pipeline(repo_name, "build", "gate_rejected", built_version, build_id=build_id)
-                        return
-                # else: "auto" or "auto_with_success" — proceed (success already checked above)
-
             else:
                 logger.info("Pipeline: skipping build (no build: in compose)", repo=repo_name)
 
             # ── Step 2: Test ──
-            test_id = str(uuid.uuid4())[:8]
-            test_action = BackgroundAction(test_id, "test", repo_name)
-            test_action.host = build_host
-            test_action.task = asyncio.current_task()
-            api._background_actions[test_id] = test_action
+            test_action = _start_stage_action("test", repo_name, build_host)
+            test_id = test_action.id
             _set_pipeline(repo_name, "test", "running", built_version, build_id=build_id, test_id=test_id, deploy_id=None)
 
             logger.info("Pipeline: starting test", repo=repo_name, action_id=test_id, tag=tag)
@@ -350,60 +381,28 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
                 output_callback=test_action.append_output,
                 cancel_event=test_action.cancel_event,
             )
-            test_result["host"] = build_host
-            test_result["auto_triggered"] = True
-            test_action.result = test_result
-
-            if not test_result.get("success") or test_action.cancel_event.is_set():
-                test_result["success"] = False
-                test_action.status = "cancelled" if test_action.cancel_event.is_set() else "failed"
+            if not _finish_stage_action(test_action, test_result, build_host):
                 _set_pipeline(repo_name, "test", "failed", built_version, build_id=build_id, test_id=test_id, deploy_id=None, log_lines=test_action.output_lines)
                 logger.warning("Pipeline: test failed", repo=repo_name)
-                if not test_action.cancel_event.is_set():
-                    await _notify_agent_failure("test", repo_name, built_version or "", test_result.get("output", ""))
+                await _notify_stage_failure("test", test_action, built_version)
                 return
 
-            test_action.status = "completed"
             _set_pipeline(repo_name, "test", "success", built_version, build_id=build_id, test_id=test_id, deploy_id=None, log_lines=test_action.output_lines)
             logger.info("Pipeline: test succeeded", repo=repo_name)
 
-            _td_cfg = api.pipeline_state.get_transition_config(repo_name, "test_to_deploy")
-            _td_mode = _td_cfg.get("mode", "auto_with_success") if _td_cfg else "auto_with_success"
-            if _td_mode == "manual":
-                logger.info("Pipeline: test→deploy manual gate, stopping", repo=repo_name)
-                api.pipeline_state.record_gate(repo_name, "test_to_deploy", False, "Manual transition — waiting for user approval", version=built_version)
+            if not await _passes_gate("test_to_deploy", repo_name, built_version, test_result.get("output", "")):
                 _set_pipeline(repo_name, "test", "gate_rejected", built_version,
                               build_id=build_id, test_id=test_id, deploy_id=None, log_lines=test_action.output_lines)
                 return
-            elif _td_mode == "agent":
-                if api.llm_agent:
-                    approved, reason = await api.llm_agent.evaluate_gate(
-                        "test_to_deploy", repo_name, built_version or "",
-                        test_result.get("output", "")
-                    )
-                    api.pipeline_state.record_gate(repo_name, "test_to_deploy", approved, reason, version=built_version)
-                    if not approved:
-                        logger.warning("Pipeline: gate test→deploy REJECTED",
-                                       repo=repo_name, reason=reason[:200])
-                        _set_pipeline(repo_name, "test", "gate_rejected", built_version,
-                                      build_id=build_id, test_id=test_id, deploy_id=None, log_lines=test_action.output_lines)
-                        return
-                    logger.info("Pipeline: gate test→deploy approved", repo=repo_name, reason=reason[:100])
-                else:
-                    api.pipeline_state.record_gate(repo_name, "test_to_deploy", False, "Agent gate unavailable: no LLM configured", version=built_version)
-                    _set_pipeline(repo_name, "test", "gate_rejected", built_version, build_id=build_id, test_id=test_id)
-                    return
-            # else: "auto" or "auto_with_success" — proceed (success already checked above)
 
             deploy_tag = tag if tag else (f"v{built_version}" if built_version else None)
 
             # ── Optional Step 2.5: QA deploy (when test_to_deploy.qa_enabled) ──
             qa_id = None
-            qa_enabled = bool(_td_cfg.get("qa_enabled", False)) if _td_cfg else False
-            if qa_enabled:
-                qa_id = str(uuid.uuid4())[:8]
-                qa_action = BackgroundAction(qa_id, "qa-deploy", repo_name)
-                api._background_actions[qa_id] = qa_action
+            _td_cfg = api.pipeline_state.get_transition_config(repo_name, "test_to_deploy")
+            if _td_cfg and _td_cfg.get("qa_enabled", False):
+                qa_action = _start_stage_action("qa-deploy", repo_name)
+                qa_id = qa_action.id
                 _set_pipeline(repo_name, "qa", "running", built_version,
                               build_id=build_id, test_id=test_id, qa_id=qa_id, deploy_id=None)
 
@@ -414,20 +413,12 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
                     output_callback=qa_action.append_output,
                     cancel_event=qa_action.cancel_event,
                 )
-                qa_result["host"] = host_name
-                qa_result["auto_triggered"] = True
-                qa_action.result = qa_result
-                qa_action.status = "completed" if qa_result.get("success") else "failed"
-
-                if not qa_result.get("success") or qa_action.cancel_event.is_set():
-                    qa_result["success"] = False
-                    qa_action.status = "cancelled" if qa_action.cancel_event.is_set() else "failed"
+                if not _finish_stage_action(qa_action, qa_result, host_name):
                     _set_pipeline(repo_name, "qa", "failed", built_version,
                                   build_id=build_id, test_id=test_id, qa_id=qa_id, deploy_id=None,
                                   log_lines=qa_action.output_lines)
                     logger.warning("Pipeline: QA deploy failed", repo=repo_name)
-                    if not qa_action.cancel_event.is_set():
-                        await _notify_agent_failure("qa", repo_name, built_version or "", qa_result.get("output", ""))
+                    await _notify_stage_failure("qa", qa_action, built_version)
                     return
 
                 _set_pipeline(repo_name, "qa", "success", built_version,
@@ -436,37 +427,19 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
                 logger.info("Pipeline: QA deploy succeeded", repo=repo_name, version=built_version)
 
                 # ── Gate: QA → Deploy (configurable, defaults to manual) ──
-                _qd_cfg = api.pipeline_state.get_transition_config(repo_name, "qa_to_deploy")
-                _qd_mode = _qd_cfg.get("mode", "manual") if _qd_cfg else "manual"
-                _qd_stop_reason = None
-                if _qd_mode == "manual":
-                    _qd_stop_reason = "Manual transition — waiting for user approval after QA"
-                elif _qd_mode == "agent":
-                    if api.llm_agent:
-                        approved, reason = await api.llm_agent.evaluate_gate(
-                            "qa_to_deploy", repo_name, built_version or "",
-                            qa_result.get("output", "")
-                        )
-                        api.pipeline_state.record_gate(repo_name, "qa_to_deploy", approved, reason, version=built_version)
-                        if not approved:
-                            _qd_stop_reason = ""  # already recorded
-                    else:
-                        _qd_stop_reason = "Agent gate unavailable: no LLM configured"
-                # else: "auto" / "auto_with_success" — QA succeeded, proceed to production
-                if _qd_stop_reason is not None:
-                    logger.info("Pipeline: qa→deploy gate stopping", repo=repo_name, mode=_qd_mode)
-                    if _qd_stop_reason:
-                        api.pipeline_state.record_gate(repo_name, "qa_to_deploy", False, _qd_stop_reason,
-                                                   version=built_version)
+                if not await _passes_gate(
+                    "qa_to_deploy", repo_name, built_version, qa_result.get("output", ""),
+                    default_mode="manual",
+                    manual_reason="Manual transition — waiting for user approval after QA",
+                ):
                     _set_pipeline(repo_name, "qa", "gate_rejected", built_version,
                                   build_id=build_id, test_id=test_id, qa_id=qa_id, deploy_id=None,
                                   log_lines=qa_action.output_lines)
                     return
 
             # ── Step 3: Deploy ──
-            deploy_id = str(uuid.uuid4())[:8]
-            deploy_action = BackgroundAction(deploy_id, "deploy", repo_name)
-            api._background_actions[deploy_id] = deploy_action
+            deploy_action = _start_stage_action("deploy", repo_name)
+            deploy_id = deploy_action.id
             _set_pipeline(repo_name, "deploy", "running", built_version,
                           build_id=build_id, test_id=test_id, qa_id=qa_id, deploy_id=deploy_id)
 
@@ -477,26 +450,26 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
                 output_callback=deploy_action.append_output,
                 cancel_event=deploy_action.cancel_event,
             )
-            deploy_result["host"] = host_name
-            deploy_result["auto_triggered"] = True
-            deploy_action.result = deploy_result
-            deploy_action.status = "completed" if deploy_result.get("success") else "failed"
-
-            if deploy_result.get("success"):
+            if _finish_stage_action(deploy_action, deploy_result, host_name):
                 _set_pipeline(repo_name, "done", "success", built_version, build_id=build_id, test_id=test_id, qa_id=qa_id, deploy_id=deploy_id, log_lines=deploy_action.output_lines)
                 logger.info("Pipeline: deploy succeeded", repo=repo_name, version=built_version)
             else:
                 _set_pipeline(repo_name, "deploy", "failed", built_version, build_id=build_id, test_id=test_id, qa_id=qa_id, deploy_id=deploy_id, log_lines=deploy_action.output_lines)
-                await _notify_agent_failure("deploy", repo_name, built_version or "", deploy_result.get("output", ""))
+                await _notify_stage_failure("deploy", deploy_action, built_version)
 
         except Exception as e:
             logger.exception("Pipeline failed", repo=repo_name, error=str(e))
+            # The interrupted stage would otherwise count as running forever
+            for action in api._background_actions.values():
+                if action.task is asyncio.current_task() and action.status == "running":
+                    action.append_output(f"{type(e).__name__}: {e}")
+                    action.status = "failed"
             current_stage = api.pipeline_state.get_legacy(repo_name).get("stage", "build")
             _set_pipeline(repo_name, current_stage, "failed", built_version)
         finally:
             _release_build_lock(repo_name)
 
-    asyncio.create_task(_run_pipeline())
+    _pipeline_tasks.spawn(_run_pipeline(), name=f"pipeline-{repo_name}")
     logger.info("Pipeline triggered", repo=repo_name)
     return True
 

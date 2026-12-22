@@ -17,8 +17,10 @@ from typing import Dict, List, Optional, Set
 
 import structlog
 
+from shared.clock import utcnow
 from shared.victorialogs import KIND_LOG, any_of, parse_time, quote, stream
 
+from .background_tasks import TaskSet
 from .notifier import notify_recurring_error
 
 logger = structlog.get_logger()
@@ -123,7 +125,7 @@ class ErrorPattern:
                 return dt.replace(tzinfo=None) if dt.tzinfo else dt
             except (ValueError, TypeError):
                 pass
-        return datetime.utcnow()
+        return utcnow()
 
     def add_occurrence(self, service: str, message: str,
                        compose_project: str = None, timestamp: str = None):
@@ -250,6 +252,7 @@ class RecurringErrorDetector:
         # Persistent history of the last 20 notified patterns (survives the 1h eviction window)
         self._notification_history: List[dict] = []
         self._running = False
+        self._tasks = TaskSet()
         self._last_scan_ts: Optional[datetime] = None
         self._scan_cycle: int = 0
         self._total_errors_found: int = 0
@@ -304,10 +307,11 @@ class RecurringErrorDetector:
                      pattern_ttl_hours=self._pattern_ttl_hours,
                      threshold=self._min_occurrences,
                      zvec_enabled=self._zvec_collection is not None)
-        asyncio.create_task(self._scan_loop())
+        self._tasks.spawn(self._scan_loop())
 
     async def stop(self):
         self._running = False
+        await self._tasks.cancel_all()
 
     # ------------------------------------------------------------------
     # Main loop
@@ -331,7 +335,7 @@ class RecurringErrorDetector:
 
     async def _scan(self):
         """One scan cycle: fetch new errors, fingerprint, detect patterns."""
-        now = datetime.utcnow()
+        now = utcnow()
         self._scan_cycle += 1
 
         if self._last_scan_ts is None:
@@ -506,9 +510,9 @@ class RecurringErrorDetector:
             project = err.get("compose_project") or err.get("container_name", "unknown")
             ts_raw = err.get("timestamp")
             try:
-                ts = datetime.fromisoformat(ts_raw) if isinstance(ts_raw, str) else datetime.utcnow()
+                ts = datetime.fromisoformat(ts_raw) if isinstance(ts_raw, str) else utcnow()
             except Exception:
-                ts = datetime.utcnow()
+                ts = utcnow()
 
             last = last_seen_per_project.get(project)
             if last is None or (ts - last) >= window:
@@ -892,7 +896,7 @@ class RecurringErrorDetector:
             "stacks": stacks,
             "first_seen": pattern.first_seen.isoformat(),
             "last_seen": pattern.last_seen.isoformat(),
-            "notified_at": datetime.utcnow().isoformat(),
+            "notified_at": utcnow().isoformat(),
             "delivered": None,  # None = not yet attempted, True = success, False = failed
         }
         self._notification_history = [

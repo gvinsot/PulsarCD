@@ -12,6 +12,8 @@ from typing import Dict, Optional, Tuple, Any
 
 import structlog
 
+from .clock import utcnow
+
 logger = structlog.get_logger()
 
 
@@ -189,7 +191,7 @@ def parse_docker_timestamp(timestamp_str: str) -> datetime:
             ts = f"{base}.{frac[:6]}"
         return datetime.fromisoformat(ts)
     except Exception:
-        return datetime.utcnow()
+        return utcnow()
 
 
 def extract_timestamp_and_message(line: str) -> Tuple[datetime, str]:
@@ -201,7 +203,7 @@ def extract_timestamp_and_message(line: str) -> Tuple[datetime, str]:
         message = line[match.end():]
         timestamp = parse_docker_timestamp(timestamp_str)
     else:
-        timestamp = datetime.utcnow()
+        timestamp = utcnow()
         message = line
 
     return timestamp, message

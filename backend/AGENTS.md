@@ -10,6 +10,11 @@
   selon les droits attendus. Examiner aussi les appelants MCP concernés.
 - Garder les opérations réseau asynchrones dans les chemins async ; respecter
   les délais, annulations et fermetures des clients existants.
+- Tâches de fond : `background_tasks.TaskSet` (référence conservée, annulation à
+  l'arrêt). Commandes locales : `local_shell.py`, jamais `subprocess.run` dans
+  une coroutine. Heure UTC naïve : `shared/clock.utcnow()`. Ruff le vérifie.
+- Les builds, tests et déploiements manuels passent par `stack_actions.py`,
+  commun aux routes REST et aux outils MCP.
 - Réutiliser `durable_json.py` pour la persistance JSON durable. Vérifier la
   compatibilité des données existantes lors d'un changement de schéma.
 - Une modification de configuration peut toucher `config.py`, `config_file.py`,

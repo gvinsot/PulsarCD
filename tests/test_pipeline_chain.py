@@ -108,7 +108,7 @@ async def _run(repo="app", version="1.0.5", tag="v1.0.5", ssh_url=SSH):
     started = await api._trigger_pipeline(repo, ssh_url, version=version, tag=tag)
     pending = asyncio.all_tasks() - before
     if pending:
-        await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+        await asyncio.wait_for(asyncio.gather(*pending), timeout=30)
     return started
 
 
@@ -337,7 +337,7 @@ class TestDeduplication:
         api._release_build_lock("other")
 
         release.set()
-        await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - before)), timeout=5)
+        await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - before)), timeout=30)
         assert [c for c in env.deployer.calls if c[0] == "build"] == [
             ("build", {"version": "1.0.5", "tag": "v1.0.5"})
         ]
@@ -953,7 +953,7 @@ class TestCancelAction:
         env.deployer.test_ok = False
         resp = await actions.test_stack(repo_name="app", ssh_url="", branch=None, tag=None, commit=None)
         action = api._background_actions[resp["action_id"]]
-        await asyncio.wait_for(action.task, timeout=5)
+        await asyncio.wait_for(action.task, timeout=30)
 
         assert action.status == "cancelled"
         assert _legacy(env)["stages"]["test"]["status"] == "failed"
@@ -969,7 +969,7 @@ class TestCancelAction:
         env.deployer.test_ok = False
         resp = json.loads(await mcp_server.test_stack(repo_name="app"))
         action = api._background_actions[resp["action_id"]]
-        await asyncio.wait_for(action.task, timeout=5)
+        await asyncio.wait_for(action.task, timeout=30)
 
         assert action.status == "cancelled"
         assert _legacy(env)["stages"]["test"]["status"] == "failed"

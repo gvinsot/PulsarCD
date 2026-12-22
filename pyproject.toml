@@ -23,15 +23,19 @@ extend-exclude = ["frontend", "docs", "devops"]
 #   B033   duplicate value in a set literal
 #   E711/E712/E721  == None, == True, type(x) == T
 #   W605   invalid escape sequence (a SyntaxWarning, an error in future Pythons)
+#   RUF006 asyncio.create_task whose task nobody references: it can be garbage
+#          collected while running (use backend/background_tasks.py)
+#   ASYNC221  subprocess.run in a coroutine freezes every request (use
+#          backend/local_shell.py)
+#   DTZ003 datetime.utcnow() is deprecated (use shared/clock.py)
 select = [
     "F", "E9", "PLE",
     "B006", "B012", "B015", "B017", "B018", "B025", "B033",
     "E711", "E712", "E721", "W605",
+    "RUF006", "ASYNC221", "DTZ003",
 ]
 ignore = [
-    # Dead locals and placeholder-less f-strings are harmless; flagging them
-    # would only churn code other changes are touching.
-    "F841",
+    # Placeholder-less f-strings are harmless.
     "F541",
 ]
 
