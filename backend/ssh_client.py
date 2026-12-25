@@ -20,7 +20,7 @@ from .models import (
     HostMetrics, LogEntry, ContainerAction
 )
 from . import utils
-from .local_shell import CANCELLED_LINE, run_shell_streaming
+from .local_shell import CANCELLED_LINE, CONNECTION_LOST_LINE, run_shell_streaming
 from .host_info import SSH_HOST_INFO_COMMAND, parse_ssh_host_info
 from .models import HostInfo
 
@@ -347,7 +347,8 @@ class SSHClient:
         """Execute a shell command, calling output_callback for each line as it arrives.
 
         stderr is merged into stdout. If cancel_event is set the process is
-        terminated. Returns (success, output).
+        terminated. Returns (success, output). A connection closed before the
+        command reported its exit status is a failure, not a success.
         """
         if self._is_local:
             return await run_shell_streaming(command, output_callback, cancel_event)
@@ -378,7 +379,9 @@ class SSHClient:
                     raw = raw.decode("utf-8", errors="replace")
                 emit(raw.rstrip("\r\n"))
             await proc.wait(check=False)
-            return (proc.exit_status or 0) == 0, "\n".join(lines).strip()
+            if proc.exit_status is None:
+                emit(CONNECTION_LOST_LINE)
+            return proc.exit_status == 0, "\n".join(lines).strip()
         except asyncio.CancelledError:
             proc.terminate()
             raise

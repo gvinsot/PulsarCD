@@ -17,7 +17,7 @@ import structlog
 from shared.clock import utcnow
 
 from .config import GitHubConfig
-from .local_shell import CANCELLED_LINE, run_shell_streaming
+from .local_shell import CANCELLED_LINE, CONNECTION_LOST_LINE, run_shell_streaming
 from .buildkit_options import buildkit_env_prefix
 from .registry import normalize_registry_host, registry_env_prefix
 
@@ -1079,6 +1079,10 @@ async def close_shared_ssh_clients() -> None:
             pass
 
 
+# Printed by deploy-service.sh once "docker stack deploy" succeeded
+STACK_SUBMITTED_LINE = "Stack submitted to the swarm"
+
+
 class StackDeployer:
     """Service for building and deploying stacks from GitHub repos."""
 
@@ -1630,6 +1634,14 @@ class StackDeployer:
 
             logger.info("Running deploy", repo=repo_name, version=deploy_version, tag=tag, qa=qa)
             await self._run_stage_script(result, deploy_cmd, clone_msg, output_callback, cancel_event)
+
+            # Deploying PulsarCD replaces this very process, which closes the SSH
+            # connection while the script waits for convergence. Once the swarm
+            # accepted the stack, that is the expected end of a self-deploy.
+            if (repo_name == "PulsarCD" and not qa and not preview_branch
+                    and result["output"].endswith(CONNECTION_LOST_LINE)
+                    and STACK_SUBMITTED_LINE in result["output"]):
+                result["success"] = True
 
         except Exception as e:
             result["output"] = str(e)

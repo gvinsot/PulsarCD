@@ -6,6 +6,8 @@ from typing import Callable, List, Optional, Tuple
 from .config import wrap_command_for_user
 
 CANCELLED_LINE = "[Cancelled by user]"
+# Ends the output of a command whose SSH channel closed without an exit status
+CONNECTION_LOST_LINE = "[PulsarCD] SSH connection closed before the command finished: outcome unknown"
 
 # asyncio's default of 64 KiB makes readline() raise on longer lines, which
 # minified bundles and JSON dumps in a build log do reach.

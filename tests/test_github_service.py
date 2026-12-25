@@ -10,19 +10,23 @@ import asyncio
 import json
 import shlex
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from backend import github_service as gh
-from backend.config import GitHubConfig
+from backend.config import GitHubConfig, HostConfig
 from backend.github_service import (
     GitHubService,
+    STACK_SUBMITTED_LINE,
     StackDeployer,
     _shell_quote_path,
     _validate_repo_name,
     _validate_ssh_url,
 )
+from backend.local_shell import CONNECTION_LOST_LINE
+from backend.ssh_client import SSHClient
 
 
 # ---------------------------------------------------------------------------
@@ -1110,6 +1114,52 @@ class TestRunCommand:
         deployer._run_local_streaming = AsyncMock(return_value=(True, "local"))
         assert await deployer._run_command("ls", output_callback=print) == (True, "local")
         host.run_shell_command.assert_not_awaited()
+
+
+class TestLostSshConnection:
+    """A closed connection carries no exit status: it must not read as success."""
+
+    @staticmethod
+    async def _stream(exit_status):
+        client = SSHClient(HostConfig(name="h", hostname="h", mode="ssh"))
+        proc = MagicMock(exit_status=exit_status)
+        proc.stdout.readline = AsyncMock(side_effect=["building\n", ""])
+        proc.wait = AsyncMock()
+        client.connect = AsyncMock(
+            return_value=MagicMock(create_process=AsyncMock(return_value=proc)))
+        lines = []
+        ok, output = await client.run_shell_command_streaming("build", lines.append)
+        assert output == "\n".join(lines)
+        return ok, lines
+
+    async def test_missing_exit_status_is_a_failure(self):
+        assert await self._stream(None) == (False, ["building", CONNECTION_LOST_LINE])
+
+    @pytest.mark.parametrize("status, expected", [(0, True), (1, False), (-1, False)])
+    async def test_exit_status_decides_otherwise(self, status, expected):
+        assert await self._stream(status) == (expected, ["building"])
+
+    @pytest.mark.parametrize("repo, qa, submitted, expected", [
+        ("PulsarCD", False, True, True),     # self-deploy: the restart cut the connection
+        ("PulsarCD", False, False, False),   # cut before the swarm got the stack
+        ("PulsarCD", True, True, False),     # QA does not replace this process
+        ("PulsarTeam", False, True, False),
+    ])
+    async def test_only_a_submitted_self_deploy_survives_it(
+            self, monkeypatch, repo, qa, submitted, expected):
+        monkeypatch.setattr("backend.recovery.snapshot_envs", AsyncMock())
+        deployer = StackDeployer(GitHubConfig(), None)
+        deployer._ensure_docker_login = AsyncMock()
+        deployer._ensure_repo_cloned = AsyncMock(return_value=(True, "cloned"))
+        output = (f"[SUCCESS] {STACK_SUBMITTED_LINE}\n" if submitted else "") + CONNECTION_LOST_LINE
+        deployer._run_command = AsyncMock(return_value=(False, output))
+        result = await deployer.deploy(
+            repo, f"git@github.com:me/{repo}.git", tag="v1.0.5", qa=qa)
+        assert result["success"] is expected
+
+    def test_deploy_script_prints_the_submitted_line(self):
+        script = Path(__file__).parent.parent / "scripts" / "deploy-service.sh"
+        assert STACK_SUBMITTED_LINE in script.read_text(encoding="utf-8")
 
 
 class TestSharedSshClient:
