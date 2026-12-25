@@ -863,6 +863,26 @@ class TestDeployCommand:
         assert ("PULSARCD_CONVERGE_TIMEOUT=1800 bash deploy-service.sh /srv/repos/my-repo 1.0.0 v1.0.0"
                 in rec.commands[0])
 
+    async def test_logs_in_to_registry_before_deploying(self, no_snapshot):
+        deployer, _ = _deployer()
+        await deployer.deploy("my-repo", SSH)
+        deployer._ensure_docker_login.assert_awaited_once()
+
+    async def test_login_failure_stops_before_snapshot(self, monkeypatch):
+        from backend import recovery
+        snapshot = AsyncMock()
+        monkeypatch.setattr(recovery, "snapshot_envs", snapshot)
+        deployer, rec = _deployer()
+        deployer._ensure_docker_login = AsyncMock(
+            side_effect=RuntimeError("Docker login failed")
+        )
+        result = await deployer.deploy("my-repo", SSH)
+        assert result["success"] is False
+        assert "Docker login failed" in result["output"]
+        snapshot.assert_not_awaited()
+        deployer._ensure_repo_cloned.assert_not_awaited()
+        assert rec.commands == []
+
     async def test_rejects_hostile_input_before_snapshot(self, monkeypatch):
         from backend import recovery
         snapshot = AsyncMock()
@@ -985,7 +1005,17 @@ class TestDockerLogin:
         await deployer._ensure_docker_login()
         cmd = rec.commands[0]
         assert cmd.endswith("--password-stdin")
-        assert shlex.split(cmd.split("|")[0]) == ["echo", "p@ss w'rd"]
+        assert shlex.split(cmd.split("|")[0]) == ["printf", "%s", "p@ss w'rd"]
+
+    async def test_failure_is_raised(self):
+        deployer = StackDeployer(GitHubConfig(registry_url="reg.local:5000",
+                                              registry_username="ci",
+                                              registry_password="secret"), None)
+        deployer._run_command = Recorder([
+            ("docker login", (False, "unauthorized")),
+        ])
+        with pytest.raises(RuntimeError, match="unauthorized"):
+            await deployer._ensure_docker_login()
 
     async def test_skipped_without_credentials(self):
         deployer = StackDeployer(GitHubConfig(registry_url="reg.local"), None)

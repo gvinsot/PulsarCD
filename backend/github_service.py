@@ -1191,15 +1191,28 @@ class StackDeployer:
             await self._run_command(f"git config --global user.email {shlex.quote(self.config.useremail)}")
 
     async def _ensure_docker_login(self) -> None:
-        """Ensure docker is logged in to the registry."""
-        if self.config.registry_url and self.config.registry_username and self.config.registry_password:
-            # Use echo to pipe password to avoid it showing in command history
-            login_cmd = f"echo {shlex.quote(self.config.registry_password)} | docker login {shlex.quote(self.config.registry_url)} -u {shlex.quote(self.config.registry_username)} --password-stdin"
-            success, output = await self._run_command(login_cmd)
-            if success:
-                logger.info("Docker login successful", registry=self.config.registry_url)
-            else:
-                logger.warning("Docker login failed", registry=self.config.registry_url, error=output)
+        """Log in to the registry on the host that runs the pipeline command.
+
+        Builds and deployments run through ``_run_command`` (SSH when
+        configured), so the login must happen there rather than in the
+        PulsarCD container. A failed login aborts the stage: the subsequent
+        pull/push would fail anyway, with less useful diagnostics.
+        """
+        if not (self.config.registry_url and self.config.registry_username
+                and self.config.registry_password):
+            return
+        # Pipe the password through stdin so it does not appear in the command.
+        login_cmd = (
+            f"printf '%s' {shlex.quote(self.config.registry_password)} | "
+            f"docker login {shlex.quote(self.config.registry_url)} "
+            f"--username {shlex.quote(self.config.registry_username)} --password-stdin"
+        )
+        success, output = await self._run_command(login_cmd)
+        if not success:
+            raise RuntimeError(
+                f"Docker login failed for registry {self.config.registry_url}: {output}"
+            )
+        logger.info("Docker login successful", registry=self.config.registry_url)
 
     async def _ensure_repo_cloned(self, repo_name: str, ssh_url: str) -> tuple[bool, str]:
         """Ensure the repository is cloned and updated on the host.
@@ -1584,6 +1597,10 @@ class StackDeployer:
             # Reject unsafe parameters before anything reaches a shell
             _validate_repo_name(repo_name)
             _validate_ssh_url(ssh_url)
+
+            # deploy-service.sh pulls images before deploying them. Authenticate
+            # on the deployment host through _run_command (SSH when configured).
+            await self._ensure_docker_login()
 
             from .recovery import snapshot_envs
             await snapshot_envs(self, repo_name)
