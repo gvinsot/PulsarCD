@@ -48,10 +48,12 @@ case "$1 $2" in
   "service ps") answer "ps_$3"; exit $? ;;
   "service logs") echo "app: boom, exiting"; exit 0 ;;
   "service update") exit 0 ;;
-  "pull "*|"tag "*) exit 0 ;;
+  "pull "*)
+    if [ -f "$STUB_DIR/pull_error" ]; then cat "$STUB_DIR/pull_error" >&2; exit 1; fi
+    exit 0 ;;
 esac
 case "$1" in
-  pull|tag) exit 0 ;;
+  tag) exit 0 ;;
   images) echo "sha256:deadbeef"; exit 0 ;;
   image) echo "registry.methodinfo.fr/app@sha256:cafe"; exit 0 ;;
 esac
@@ -365,6 +367,31 @@ class DeployServiceVerificationTests(_StubbedBash):
         ps = next(i for i, c in enumerate(calls) if c.startswith("stack\tps"))
         deploy = next(i for i, c in enumerate(calls) if c.startswith("stack\tdeploy"))
         self.assertLess(ps, deploy)
+
+    def test_image_for_another_platform_is_left_to_the_nodes(self):
+        for error in (
+            "no matching manifest for linux/amd64 in the manifest list entries",
+            "Error response from daemon: no match for platform in manifest sha256:abc: not found",
+        ):
+            with self.subTest(error=error):
+                self.write("pull_error", error + "\n")
+                self.write("inspect_repo_web", inspect_line("1"))
+                self.write("ps_repo_web", task("t1"))
+                result = self.deploy()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("the target nodes will pull it", result.stdout)
+                calls = (self.stub / "calls.log").read_text()
+                self.assertIn("--with-registry-auth", calls)
+
+    def test_other_pull_failures_stop_and_show_the_docker_error(self):
+        for error in ("unauthorized: authentication required",
+                      "manifest for registry.methodinfo.fr/app:42 not found: manifest unknown"):
+            with self.subTest(error=error):
+                self.write("pull_error", error + "\n")
+                result = self.deploy()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(error, result.stdout + result.stderr)
+                self.assertNotIn("stack\tdeploy", (self.stub / "calls.log").read_text())
 
     def test_crash_loop_exits_3_with_marker_and_skips_post_hook(self):
         self.write("inspect_repo_web", inspect_line("1"))

@@ -56,6 +56,9 @@ _log_level = os.environ.get("AGENT_LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
     level=getattr(logging, _log_level, logging.INFO),
 )
+# asyncssh logs every remote command verbatim at INFO, including the registry
+# password piped to "docker login". Keep it at WARNING whatever the app level.
+logging.getLogger("asyncssh").setLevel(logging.WARNING)
 
 # Configure structured logging
 structlog.configure(

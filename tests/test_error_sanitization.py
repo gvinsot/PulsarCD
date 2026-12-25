@@ -201,3 +201,12 @@ class TestDefaultIsProduction:
         body = resp.json()
         assert body.get("error") == "Internal server error"
         assert "stack" not in body
+
+
+def test_asyncssh_does_not_log_remote_commands():
+    """asyncssh logs commands at INFO, and "docker login" carries the password."""
+    import logging
+
+    import backend.main  # noqa: F401 -- configures logging on import
+
+    assert not logging.getLogger("asyncssh").isEnabledFor(logging.INFO)

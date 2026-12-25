@@ -854,38 +854,67 @@ IMAGES=$(grep -E "^\s+image:" "$DEPLOY_COMPOSE" | \
     sed "s|\${DOCKER_REGISTRY_URL}|${REGISTRY}|g" | \
     grep "^${REGISTRY}/" || true)
 
+# Pull an image on this host. Returns 0 when pulled, 1 on failure (the Docker
+# error is shown), and 2 when the registry serves the image but not for this
+# host's platform. The last case is normal in a mixed-architecture swarm (e.g.
+# an arm64-only image built with x-platforms and placed on an arm64 node): the
+# nodes pull their own images during "docker stack deploy --with-registry-auth",
+# and the convergence check catches a node that cannot.
+pull_image() {
+    local image="$1" err_file err rc=0
+    err_file=$(mktemp)
+    docker pull "$image" 2>"$err_file" || rc=$?
+    err=$(cat "$err_file")
+    rm -f "$err_file"
+    [ "$rc" -eq 0 ] && return 0
+    # Classic image store, then containerd image store wording.
+    if [[ "$err" == *"no matching manifest for "* || "$err" == *"no match for platform in manifest"* ]]; then
+        return 2
+    fi
+    log_error "docker pull $image: ${err:-exit code $rc}"
+    return 1
+}
+
+SKIPPED_PULLS=0
 for img in $IMAGES; do
     RESOLVED_IMG=$(resolve_image_name "$img" "$VERSION")
     log_info "Pulling $RESOLVED_IMG"
-    
-    # Try to pull with resolved name
-    if docker pull "$RESOLVED_IMG" 2>/dev/null; then
-        log_success "Pulled $RESOLVED_IMG"
-    else
-        # If that fails and resolved tag is "latest", try with version tag
-        if [[ "$RESOLVED_IMG" =~ :latest$ ]]; then
-            BASE_IMAGE="${RESOLVED_IMG%:*}"
-            log_info "Trying ${BASE_IMAGE}:${VERSION} instead..."
-            if docker pull "${BASE_IMAGE}:${VERSION}" 2>/dev/null; then
-                log_success "Pulled ${BASE_IMAGE}:${VERSION}"
-                # Tag it as the resolved name for docker stack deploy
-                docker tag "${BASE_IMAGE}:${VERSION}" "$RESOLVED_IMG"
-            else
-                log_error "Failed to pull image: $RESOLVED_IMG (also tried ${BASE_IMAGE}:${VERSION})"
-                log_error "Make sure the image exists and you're logged into the registry"
-                rm -f "$DEPLOY_COMPOSE"
-                exit 1
-            fi
-        else
-            log_error "Failed to pull image: $RESOLVED_IMG"
-            log_error "Make sure the image exists and you're logged into the registry"
-            rm -f "$DEPLOY_COMPOSE"
-            exit 1
+
+    PULL_RC=0
+    pull_image "$RESOLVED_IMG" || PULL_RC=$?
+    FAILED_PULL="$RESOLVED_IMG"
+
+    # If that fails and resolved tag is "latest", try with version tag
+    if [ "$PULL_RC" -eq 1 ] && [[ "$RESOLVED_IMG" =~ :latest$ ]]; then
+        VERSIONED_IMG="${RESOLVED_IMG%:*}:${VERSION}"
+        log_info "Trying $VERSIONED_IMG instead..."
+        FAILED_PULL="$RESOLVED_IMG (also tried $VERSIONED_IMG)"
+        if pull_image "$VERSIONED_IMG"; then
+            PULL_RC=0
+            # Tag it as the resolved name for docker stack deploy
+            docker tag "$VERSIONED_IMG" "$RESOLVED_IMG"
         fi
     fi
+
+    case "$PULL_RC" in
+        0) log_success "Pulled $RESOLVED_IMG" ;;
+        2)
+            log_warning "$RESOLVED_IMG is not built for this host's platform; the target nodes will pull it"
+            SKIPPED_PULLS=$((SKIPPED_PULLS + 1))
+            ;;
+        *)
+            log_error "Failed to pull image: $FAILED_PULL"
+            rm -f "$DEPLOY_COMPOSE"
+            exit 1
+            ;;
+    esac
 done
 
-log_success "All images pulled successfully!"
+if [ "$SKIPPED_PULLS" -gt 0 ]; then
+    log_success "Images checked ($SKIPPED_PULLS left to the target nodes)"
+else
+    log_success "All images pulled successfully!"
+fi
 
 # Show image SHAs
 echo ""
