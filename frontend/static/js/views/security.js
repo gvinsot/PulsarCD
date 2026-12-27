@@ -144,6 +144,10 @@ function renderSecurity(data, detail) {
         SECURITY_INTERVAL_LABELS[data.timeline_interval] || data.timeline_interval;
 
     document.getElementById('security-geoip-missing').style.display = data.geoip_available === false ? '' : 'none';
+    // Both licenses require crediting the source of the locations shown.
+    const database = data.geoip_database || '';
+    document.getElementById('security-geoip-maxmind').style.display = database.startsWith('GeoLite2') ? '' : 'none';
+    document.getElementById('security-geoip-dbip').style.display = database.startsWith('DBIP') ? '' : 'none';
 
     renderSecurityChart(data.timeline, data.window_minutes);
     renderSecurityCategories(data.attack_categories || []);
@@ -359,7 +363,7 @@ function addSecurityLocations(data) {
     if (data && data.locations) Object.assign(securityLocations, data.locations);
 }
 
-/** "City, Country" of an address, or '' when the GeoLite2 database has none. */
+/** "City, Country" of an address, or '' when the city database has none. */
 function securityLocationText(ip) {
     const location = securityLocations[ip];
     return location ? [location.city, location.country].filter(Boolean).join(', ') : '';

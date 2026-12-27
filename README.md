@@ -95,7 +95,7 @@ always add up to the total above them.
 
 ### Security
 - **Attack Detection**: Client IPs and endpoints ranked from the Traefik access logs and Coraza WAF blocks - floods, scanners, credential probing - attack categories (injection, traversal, secrets, known exploits, WordPress, PHP, backups) with the probes that got a 2xx, and a request explorer; click a bar of the timeline to focus everything on that time slot
-- **Client Location**: City and country of every client IP, from the GeoLite2 City database downloaded into the image at each build (needs free MaxMind credentials, see [Locating client IPs](#locating-client-ips))
+- **Client Location**: City and country of every client IP, from a city database downloaded into the image at each build (see [Locating client IPs](#locating-client-ips))
 - **Block at the Edge**: Refuse an address or CIDR range in Traefik, in front of the WAF, without redeploying anything
 
 ### Container Management
@@ -350,7 +350,7 @@ pulsarcd/
 │   ├── collector.py        # Legacy log/metrics collection service
 │   ├── config.py           # Configuration management (env vars)
 │   ├── docker_client.py    # Docker API client
-│   ├── geoip.py            # City and country of client IPs (GeoLite2)
+│   ├── geoip.py            # City and country of client IPs
 │   ├── github_service.py   # GitHub integration for stack deployment
 │   ├── host_client.py      # Unified host client interface
 │   ├── main.py             # Application entry point
@@ -958,8 +958,10 @@ rule or a client's *Explore requests* opens it on the matching requests.
 ### Locating client IPs
 
 The Security view shows the city and country of each client IP. Lookups are
-local (`backend/geoip.py`), against the GeoLite2 City database that the image
-build downloads from MaxMind: no address is sent to a third party. MaxMind
+local (`backend/geoip.py`), against a database that the image build downloads:
+no address is sent to a third party. It works without any setup, with
+[DB-IP City Lite](https://db-ip.com/db/download/ip-to-city-lite) (CC BY 4.0,
+updated monthly). To use GeoLite2 City instead, updated more often, MaxMind
 requires a free account:
 
 1. sign up for GeoLite2 at <https://www.maxmind.com/en/geolite2/signup> and
@@ -976,9 +978,10 @@ requires a free account:
 
 `scripts/build-push.sh` gives every build a new `PULSARCD_BUILD_ID`, which
 bypasses the layer cache so the database is downloaded again each time.
-GeoLite2 accounts are limited to 30 downloads a day. Without credentials, or
-when a download fails, the build logs a warning and goes on: the image then has
-no database and the view says that locations are unavailable.
+GeoLite2 accounts are limited to 30 downloads a day. When the GeoLite2 download
+fails, the build falls back to DB-IP. If that fails too, it logs a warning and
+goes on: the image then has no database and the view says that locations are
+unavailable. The view credits whichever source the image contains.
 
 For a manual build:
 

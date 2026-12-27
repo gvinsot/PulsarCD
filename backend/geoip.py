@@ -1,7 +1,7 @@
-"""City and country of client addresses, from the GeoLite2 City database.
+"""City and country of client addresses, from a local city database.
 
-The image build downloads the database (scripts/fetch_geolite2.py). It is
-optional: without it, every lookup answers None and the Security view says so.
+The image build downloads GeoLite2 City or, without MaxMind credentials, DB-IP
+City Lite, which has the same format (scripts/fetch_geolite2.py). It is optional: without it, every lookup answers None and the Security view says so.
 """
 
 import ipaddress
@@ -13,7 +13,7 @@ import structlog
 
 logger = structlog.get_logger()
 
-DATABASE_PATH = Path(__file__).resolve().parent.parent / "geoip" / "GeoLite2-City.mmdb"
+DATABASE_PATH = Path(__file__).resolve().parent.parent / "geoip" / "city.mmdb"
 
 Location = Dict[str, Optional[str]]
 
@@ -32,14 +32,20 @@ class GeoIP:
             try:
                 self._reader = maxminddb.open_database(str(self._path))
             except FileNotFoundError:
-                logger.warning("No GeoLite2 database: client locations are unavailable", path=str(self._path))
+                logger.warning("No city database: client locations are unavailable", path=str(self._path))
             except (OSError, ValueError, maxminddb.InvalidDatabaseError) as e:
-                logger.error("Unreadable GeoLite2 database", path=str(self._path), error=str(e))
+                logger.error("Unreadable city database", path=str(self._path), error=str(e))
         return self._reader
 
     @property
     def available(self) -> bool:
         return self._database() is not None
+
+    @property
+    def database_type(self) -> Optional[str]:
+        """"GeoLite2-City" or "DBIP-City-Lite"; the view credits the source."""
+        reader = self._database()
+        return reader.metadata().database_type if reader else None
 
     def locate(self, ip: str) -> Optional[Location]:
         """City and country (English names) of one address; None when unknown.

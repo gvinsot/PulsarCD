@@ -73,6 +73,7 @@ async def get_security_overview(
         ips.extend(top.get("key") for top in row.get("top_ips", []))
     overview["locations"] = geoip.locate_all(ips)
     overview["geoip_available"] = geoip.available
+    overview["geoip_database"] = geoip.database_type
     return overview
 
 

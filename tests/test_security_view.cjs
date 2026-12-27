@@ -154,3 +154,14 @@ test('the view says when the image has no location database', () => {
     e.context.renderSecurity(overview({ geoip_available: true }), null);
     assert.equal(e.get('security-geoip-missing').style.display, 'none');
 });
+
+test('the view credits the source of the locations', () => {
+    const e = view();
+    const credits = () => ['maxmind', 'dbip'].filter(id => e.get(`security-geoip-${id}`).style.display === '');
+    e.context.renderSecurity(overview({ geoip_available: true, geoip_database: 'DBIP-City-Lite' }), null);
+    assert.deepEqual(credits(), ['dbip']);
+    e.context.renderSecurity(overview({ geoip_available: true, geoip_database: 'GeoLite2-City' }), null);
+    assert.deepEqual(credits(), ['maxmind']);
+    e.context.renderSecurity(overview({ geoip_available: false, geoip_database: null }), null);
+    assert.deepEqual(credits(), []);
+});

@@ -94,7 +94,7 @@ RUN bash scripts/static-checks.sh
 CMD ["bash", "scripts/dev.sh", "test"]
 
 # ============================================================================
-# Stage: geoip - GeoLite2 City database (city and country in the Security view)
+# Stage: geoip - city database (city and country in the Security view)
 # ============================================================================
 FROM base AS geoip
 
@@ -103,10 +103,11 @@ COPY scripts/fetch_geolite2.py ./scripts/fetch_geolite2.py
 # file passes it), so the layer cache never serves an old database. The echo
 # makes the RUN depend on it.
 ARG GEOIP_REFRESH=
-# The script only warns when the credentials are missing or the download fails.
+# Without credentials the script falls back to DB-IP City Lite; when every
+# download fails it only warns.
 RUN --mount=type=secret,id=maxmind_account_id \
     --mount=type=secret,id=maxmind_license_key \
-    echo "GeoLite2 refresh: ${GEOIP_REFRESH:-none}" && python scripts/fetch_geolite2.py /geoip
+    echo "City database refresh: ${GEOIP_REFRESH:-none}" && python scripts/fetch_geolite2.py /geoip
 
 # ============================================================================
 # Stage: production (default) - Run the application

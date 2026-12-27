@@ -1,13 +1,15 @@
-"""Client locations: GeoLite2 lookups, the image build's download, the Security API.
+"""Client locations: city lookups, the image build's download, the Security API.
 
 fixtures/GeoLite2-City-Test.mmdb comes from https://github.com/maxmind/MaxMind-DB
 (test-data), which publishes it for this purpose.
 """
 
+import gzip
 import io
 import tarfile
 import urllib.error
 import urllib.request
+from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -20,6 +22,11 @@ from scripts import fetch_geolite2 as fetch
 
 ROOT = Path(__file__).resolve().parent.parent
 DATABASE = Path(__file__).parent / "fixtures" / "GeoLite2-City-Test.mmdb"
+# DB-IP's databases have the same format; only the type in the metadata differs.
+# It is one byte longer, which moves the string that "languages" points to.
+DBIP = (DATABASE.read_bytes()
+        .replace(b"\x4dGeoLite2-City", b"\x4eDBIP-City-Lite")
+        .replace(b"\x49languages\x01\x04\x20\x77", b"\x49languages\x01\x04\x20\x78"))
 LONDON = {"city": "London", "country": "United Kingdom", "country_code": "GB"}
 
 
@@ -39,7 +46,7 @@ class TestLookup:
         corrupt.write_bytes(b"not a database")
         for path in (tmp_path / "absent.mmdb", corrupt):
             geoip = GeoIP(path)
-            assert not geoip.available
+            assert not geoip.available and geoip.database_type is None
             assert geoip.locate("81.2.69.160") is None
 
 
@@ -67,18 +74,35 @@ class TestDownload:
         out = tmp_path / "out"
         with patch.object(fetch.urllib.request, "urlopen", **urlopen) as mock:
             code = fetch.main(["fetch", str(out)], secrets)
-        return code, out / "GeoLite2-City.mmdb", mock
+        return code, out / "city.mmdb", mock
 
     def test_database_is_installed(self, tmp_path, credentials):
         code, database, _ = self._run(tmp_path, credentials, return_value=io.BytesIO(_archive()))
         assert code == 0
         assert GeoIP(database).locate("81.2.69.160") == LONDON
+        assert GeoIP(database).database_type == "GeoLite2-City"
 
-    def test_without_credentials_nothing_is_requested(self, tmp_path, capsys):
-        code, database, urlopen = self._run(tmp_path, str(tmp_path / "none"))
-        assert code == 0 and not database.exists()
-        urlopen.assert_not_called()
+    def test_without_credentials_dbip_is_used(self, tmp_path, capsys):
+        code, database, urlopen = self._run(tmp_path, str(tmp_path / "none"),
+                                            return_value=io.BytesIO(gzip.compress(DBIP)))
+        assert code == 0
+        assert GeoIP(database).locate("81.2.69.160") == LONDON
+        assert GeoIP(database).database_type == "DBIP-City-Lite"
+        assert [call.args[0].host for call in urlopen.call_args_list] == ["download.db-ip.com"]
         assert "MAXMIND_LICENSE_KEY" in capsys.readouterr().err
+
+    def test_dbip_replaces_a_refused_geolite2_and_tries_the_previous_month(self, tmp_path, credentials):
+        code, database, urlopen = self._run(tmp_path, credentials, side_effect=[
+            urllib.error.HTTPError(fetch.URL, 429, "Too Many Requests", None, None),
+            urllib.error.HTTPError(fetch.DBIP_URL, 404, "Not Found", None, None),
+            io.BytesIO(gzip.compress(DBIP))])
+        assert code == 0 and urlopen.call_count == 3
+        assert GeoIP(database).database_type == "DBIP-City-Lite"
+        # The MaxMind credentials are for MaxMind only.
+        assert not any(call.args[0].has_header("Authorization") for call in urlopen.call_args_list[1:])
+
+    def test_dbip_months_across_a_year(self):
+        assert fetch.dbip_months(date(2027, 1, 31)) == ["2027-01", "2026-12"]
 
     @pytest.mark.parametrize("result", [
         {"side_effect": urllib.error.HTTPError(fetch.URL, 429, "Too Many Requests", None, None)},
@@ -87,6 +111,8 @@ class TestDownload:
         {"return_value": io.BytesIO(_archive()[:2000])},
         {"return_value": io.BytesIO(_archive(name="x/README.txt"))},
         {"return_value": io.BytesIO(_archive(content=b"garbage"))},
+        {"side_effect": lambda *a, **k: io.BytesIO(gzip.compress(b"garbage"))},
+        {"side_effect": lambda *a, **k: io.BytesIO(gzip.compress(DBIP)[:2000])},
     ])
     def test_a_failed_download_only_warns(self, tmp_path, credentials, capsys, result):
         code, database, _ = self._run(tmp_path, credentials, **result)
@@ -131,6 +157,7 @@ class TestSecurityApi:
         data = self._get(client, auth_headers, "get_security_overview", payload, "/api/security/overview")
         assert set(data["locations"]) == {"81.2.69.160", "89.160.20.112", "2.125.160.216"}
         assert data["geoip_available"] is True
+        assert data["geoip_database"] == "GeoLite2-City"
 
     def test_requests_and_client(self, client, auth_headers):
         events = [{"client_ip": "81.2.69.160"}, {"client_ip": "10.0.0.1"}]
