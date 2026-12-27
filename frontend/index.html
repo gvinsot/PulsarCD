@@ -883,6 +883,7 @@
                                 <thead>
                                     <tr>
                                         <th>IP</th>
+                                        <th>Location</th>
                                         <th>Signals</th>
                                         <th class="num">Requests</th>
                                         <th class="num" title="Busiest minute of the window. Beyond 6 hours, busiest 5 minutes (beyond 24 hours, busiest hour) divided back to a per-minute rate, so short bursts show smaller there.">Peak/min</th>
@@ -896,7 +897,7 @@
                                     </tr>
                                 </thead>
                                 <tbody id="security-ips-body">
-                                    <tr><td colspan="11" class="security-empty">Loading&hellip;</td></tr>
+                                    <tr><td colspan="12" class="security-empty">Loading&hellip;</td></tr>
                                 </tbody>
                             </table>
                         </div>
@@ -978,6 +979,7 @@
                                     <tr>
                                         <th>Time</th>
                                         <th>Client</th>
+                                        <th>Location</th>
                                         <th>Status</th>
                                         <th>Method</th>
                                         <th>Host</th>
@@ -986,7 +988,7 @@
                                     </tr>
                                 </thead>
                                 <tbody id="security-requests-body">
-                                    <tr><td colspan="7" class="security-empty">Loading&hellip;</td></tr>
+                                    <tr><td colspan="8" class="security-empty">Loading&hellip;</td></tr>
                                 </tbody>
                             </table>
                         </div>
@@ -1008,6 +1010,7 @@
                                 <thead>
                                     <tr>
                                         <th>Address</th>
+                                        <th>Location</th>
                                         <th>Reason</th>
                                         <th>Blocked by</th>
                                         <th>Blocked</th>
@@ -1016,7 +1019,7 @@
                                     </tr>
                                 </thead>
                                 <tbody id="security-blocklist-body">
-                                    <tr><td colspan="6" class="security-empty">Loading&hellip;</td></tr>
+                                    <tr><td colspan="7" class="security-empty">Loading&hellip;</td></tr>
                                 </tbody>
                             </table>
                         </div>
@@ -1024,6 +1027,11 @@
                         <h4 class="security-panel-title">WAF rules triggered <span class="security-hint">click a rule for the blocked requests</span></h4>
                         <div id="security-waf-rules" class="security-waf-rules"></div>
                     </div>
+
+                    <p class="security-panel-hint security-geoip-note">
+                        <span class="start-hidden" id="security-geoip-missing">Locations are unavailable: this image was built without the GeoLite2 database (see the README).</span>
+                        This product includes GeoLite2 Data created by MaxMind, available from <a href="https://www.maxmind.com" target="_blank" rel="noopener noreferrer">https://www.maxmind.com</a>.
+                    </p>
                 </div>
             </section>
 
@@ -1694,7 +1702,7 @@
             <div id="security-ip-modal" class="modal">
                 <div class="modal-content modal-lg">
                     <div class="modal-header">
-                        <h2>Client <span id="security-ip-modal-ip" class="security-ip-title"></span></h2>
+                        <h2>Client <span id="security-ip-modal-ip" class="security-ip-title"></span> <span id="security-ip-modal-location" class="security-location"></span></h2>
                         <button class="modal-close" data-click="closeSecurityIpModal">&times;</button>
                     </div>
                     <div class="modal-body">

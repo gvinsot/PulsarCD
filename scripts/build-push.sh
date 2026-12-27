@@ -485,6 +485,9 @@ export REGISTRY
 export REPO_NAME="${REPO_NAME:-$(basename "$REPO_PATH")}"
 export VERSION="${VERSION}"
 export DOCKER_REGISTRY_URL="${DOCKER_REGISTRY_URL:-$REGISTRY}"
+# Unique per run: a compose build arg set to it reruns, on every build, the
+# Dockerfile steps that depend on it (e.g. downloading data that changes).
+export PULSARCD_BUILD_ID="$(date +%s)-$$"
 
 log_info "REGISTRY_URL=$REGISTRY_URL"
 log_info "REPO_NAME=$REPO_NAME"

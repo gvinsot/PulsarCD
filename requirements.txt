@@ -51,6 +51,9 @@ bcrypt>=4.0.0
 # this project uses.
 mcp>=1.30.0,<2
 
+# GeoLite2 City lookups (Security view), see backend/geoip.py
+maxminddb>=3.3.0,<4
+
 # Utilities
 python-dateutil>=2.8.2
 pyyaml>=6.0.1

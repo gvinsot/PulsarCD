@@ -401,6 +401,21 @@
     color: var(--accent-secondary);
 }
 
+.security-location {
+    font-family: var(--font-sans);
+    font-size: 0.75rem;
+    font-weight: normal;
+    color: var(--text-secondary);
+}
+
+.security-geoip-note {
+    margin-top: 12px;
+}
+
+.security-geoip-note a {
+    color: var(--accent-secondary);
+}
+
 .security-ip-summary {
     display: flex;
     flex-direction: column;

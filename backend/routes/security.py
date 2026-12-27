@@ -19,6 +19,7 @@ from shared.access_log import (
     normalize_ip,
 )
 
+from ..geoip import geoip
 from ..ip_blocklist import (
     covers as ip_blocklist_covers,
     validate_target as ip_blocklist_validate,
@@ -65,6 +66,13 @@ async def get_security_overview(
     if api.ip_blocklist:
         for entry in overview.get("ips", []):
             entry["blocked"] = api.ip_blocklist.blocked_entry(entry.get("ip", ""))
+    # One map per answer rather than a field on each row: the same address
+    # shows up among the clients, the endpoints and the attacks.
+    ips = [entry.get("ip") for entry in overview.get("ips", [])]
+    for row in [*overview.get("endpoints", []), *overview.get("attacks", [])]:
+        ips.extend(top.get("key") for top in row.get("top_ips", []))
+    overview["locations"] = geoip.locate_all(ips)
+    overview["geoip_available"] = geoip.available
     return overview
 
 
@@ -83,6 +91,7 @@ async def get_security_ip_events(
     return {
         "ip": normalized,
         "internal": is_internal_ip(normalized),
+        "locations": geoip.locate_all([normalized]),
         "blocked": api.ip_blocklist.blocked_entry(normalized) if api.ip_blocklist else None,
         "events": await api.logstore.get_security_ip_events(normalized, minutes=minutes, **window),
     }
@@ -111,11 +120,13 @@ async def get_security_requests(
     filters = {"ip": ip, "host": host, "path": path, "uri": uri, "rule": rule, "text": q,
                "status": status, "category": category}
     try:
-        return await api.logstore.get_security_requests(
+        result = await api.logstore.get_security_requests(
             {k: v for k, v in filters.items() if v}, minutes=minutes,
             include_internal=include_internal, **_range(minutes, start, end))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    result["locations"] = geoip.locate_all(e.get("client_ip") for e in result.get("events", []))
+    return result
 
 
 # ---- Blocking a client at the edge -----------------------------------------
@@ -129,8 +140,10 @@ async def get_security_requests(
 @router.get("/api/security/blocklist")
 async def get_security_blocklist():
     """Addresses currently refused at the edge."""
+    entries = api.ip_blocklist.list_entries() if api.ip_blocklist else []
     return {
-        "entries": api.ip_blocklist.list_entries() if api.ip_blocklist else [],
+        "entries": entries,
+        "locations": geoip.locate_all(entry["ip"] for entry in entries),
         # False means blocking is inert: the edge has no key to poll with, so
         # an entry added here would never be enforced.  The view says so
         # rather than letting an operator believe an attacker is gone.

@@ -39,6 +39,8 @@ let securityRequestFilters = {};
 let securityRequestsRequest = 0;
 let securityIpRequest = 0;
 let securityIpModalIp = null;
+// Address -> { city, country, country_code }, gathered from every answer.
+let securityLocations = {};
 
 function startSecurityPolling() {
     stopSecurityPolling();
@@ -96,6 +98,7 @@ async function loadSecurity() {
             apiGet('/security/blocklist'),
             slice ? apiGet(`/security/overview?${sliceParams}`) : null,
         ]);
+        [blocklist, data, sliceData].forEach(addSecurityLocations);
         if (blocklist) renderSecurityBlocklist(blocklist);
         if (!data) return;
         securityData = data;
@@ -140,6 +143,8 @@ function renderSecurity(data, detail) {
     document.getElementById('security-interval').textContent =
         SECURITY_INTERVAL_LABELS[data.timeline_interval] || data.timeline_interval;
 
+    document.getElementById('security-geoip-missing').style.display = data.geoip_available === false ? '' : 'none';
+
     renderSecurityChart(data.timeline, data.window_minutes);
     renderSecurityCategories(data.attack_categories || []);
     renderSecurityFocus();
@@ -150,7 +155,7 @@ function renderSecurity(data, detail) {
 function renderSecurityDetail(detail) {
     if (!detail) {
         const text = securitySliceFailed ? 'Could not load this time slot' : 'Loading&hellip;';
-        document.getElementById('security-ips-body').innerHTML = `<tr><td colspan="11" class="security-empty">${text}</td></tr>`;
+        document.getElementById('security-ips-body').innerHTML = `<tr><td colspan="12" class="security-empty">${text}</td></tr>`;
         document.getElementById('security-endpoints-body').innerHTML = `<tr><td colspan="8" class="security-empty">${text}</td></tr>`;
         document.getElementById('security-attacks-body').innerHTML = `<tr><td colspan="7" class="security-empty">${text}</td></tr>`;
         document.getElementById('security-waf-rules').innerHTML = '';
@@ -350,6 +355,21 @@ function securityShare(part, total) {
     return total ? ` <span class="text-muted">(${Math.round(100 * part / total)}%)</span>` : '';
 }
 
+function addSecurityLocations(data) {
+    if (data && data.locations) Object.assign(securityLocations, data.locations);
+}
+
+/** "City, Country" of an address, or '' when the GeoLite2 database has none. */
+function securityLocationText(ip) {
+    const location = securityLocations[ip];
+    return location ? [location.city, location.country].filter(Boolean).join(', ') : '';
+}
+
+function securityLocationCell(ip) {
+    const text = escapeHtml(securityLocationText(ip));
+    return `<td class="security-ellipsis security-location" title="${text}">${text || '&mdash;'}</td>`;
+}
+
 function securityIpLink(ip) {
     return `<span class="mono security-link" data-click="openSecurityIp" data-args="${uiArgs(ip)}" data-click-stop>${escapeHtml(ip)}</span>`;
 }
@@ -357,7 +377,7 @@ function securityIpLink(ip) {
 function renderSecurityIps(ips, scope) {
     const body = document.getElementById('security-ips-body');
     if (!ips.length) {
-        body.innerHTML = `<tr><td colspan="11" class="security-empty">No request ${scope}</td></tr>`;
+        body.innerHTML = `<tr><td colspan="12" class="security-empty">No request ${scope}</td></tr>`;
         return;
     }
     body.innerHTML = ips.map(ip => {
@@ -365,6 +385,7 @@ function renderSecurityIps(ips, scope) {
         return `
         <tr class="security-row ${securityRowClass(ip.score)}" data-click="openSecurityIp" data-args="${uiArgs(ip.ip)}">
             <td class="mono">${escapeHtml(ip.ip)}${ip.internal ? ' <span class="security-internal">internal</span>' : ''}</td>
+            ${securityLocationCell(ip.ip)}
             <td class="security-flags-cell">${securityFlagBadges(ip.flags)}</td>
             <td class="num">${formatNumber(ip.requests)}</td>
             <td class="num">${formatNumber(ip.peak_per_minute)}</td>
@@ -387,7 +408,10 @@ function renderSecurityEndpoints(endpoints, scope) {
     }
     body.innerHTML = endpoints.map(ep => {
         const top = ep.top_ips[0];
-        const topClient = top ? `${securityIpLink(top.key)}${securityShare(top.count, ep.requests)}` : '&mdash;';
+        const location = top ? escapeHtml(securityLocationText(top.key)) : '';
+        const topClient = top
+            ? `${securityIpLink(top.key)}${securityShare(top.count, ep.requests)}${location ? `<div class="security-location">${location}</div>` : ''}`
+            : '&mdash;';
         const endpoint = `${ep.host}${ep.path}`;
         return `
         <tr class="security-row ${securityRowClass(ep.score)}" data-click="showSecurityRequests" data-args="${uiArgs({ host: ep.host, path: ep.path })}" title="Show the requests of this endpoint">
@@ -417,9 +441,10 @@ function renderSecurityAttacks(attacks, scope) {
                 + ` on ${t.hosts.join(', ')}`;
             return `<span class="security-chip mono${t.answered ? ' security-chip-alert' : ''}" title="${escapeHtml(title)}" data-click="showSecurityRequests" data-args="${uiArgs(filters)}" data-click-stop>${escapeHtml(t.target)} <span class="text-muted">&times;${formatNumber(t.count)}</span></span>`;
         }).join('');
-        const clients = cat.top_ips.map(c =>
-            `<span class="security-chip mono" data-click="openSecurityIp" data-args="${uiArgs(c.key)}" data-click-stop>${escapeHtml(c.key)} <span class="text-muted">&times;${formatNumber(c.count)}</span></span>`
-        ).join('');
+        const clients = cat.top_ips.map(c => {
+            const location = escapeHtml(securityLocationText(c.key));
+            return `<span class="security-chip mono" title="${location}" data-click="openSecurityIp" data-args="${uiArgs(c.key)}" data-click-stop>${escapeHtml(c.key)}${location ? ` <span class="security-location">${location}</span>` : ''} <span class="text-muted">&times;${formatNumber(c.count)}</span></span>`;
+        }).join('');
         const answered = cat.answered
             ? `<span class="security-status-error" title="Check these targets did not serve anything sensitive">${formatNumber(cat.answered)}</span>`
             : '<span class="text-muted">0</span>';
@@ -527,7 +552,7 @@ function securityEventRow(e, withClient) {
     return `
         <tr>
             <td class="mono security-nowrap">${escapeHtml(time)}</td>
-            ${withClient ? `<td>${e.client_ip ? securityIpLink(e.client_ip) : ''}</td>` : ''}
+            ${withClient ? `<td>${e.client_ip ? securityIpLink(e.client_ip) : ''}</td>${securityLocationCell(e.client_ip)}` : ''}
             <td class="security-nowrap">${securityEventStatus(e)}</td>
             <td>${escapeHtml(e.method || '')}</td>
             <td class="security-ellipsis" title="${escapeHtml(host)}">${escapeHtml(host)}</td>
@@ -553,13 +578,14 @@ async function loadSecurityRequests() {
     const scope = securitySlice ? `in ${formatSecuritySlice(securitySlice)}` : 'in this window';
     if (error || data.error) {
         status.textContent = '';
-        body.innerHTML = `<tr><td colspan="7" class="security-empty">${escapeHtml(error || data.error)}</td></tr>`;
+        body.innerHTML = `<tr><td colspan="8" class="security-empty">${escapeHtml(error || data.error)}</td></tr>`;
         return;
     }
+    addSecurityLocations(data);
     const events = data.events;
     if (!events.length) {
         status.textContent = '';
-        body.innerHTML = `<tr><td colspan="7" class="security-empty">No matching request ${escapeHtml(scope)}</td></tr>`;
+        body.innerHTML = `<tr><td colspan="8" class="security-empty">No matching request ${escapeHtml(scope)}</td></tr>`;
         return;
     }
     status.textContent = events.length >= data.limit
@@ -624,12 +650,13 @@ function renderSecurityBlocklist(data) {
     setSecurityTabCount('edge', entries.length ? formatNumber(entries.length) : '', false,
         entries.length ? `${entries.length} blocked address(es) or range(s)` : '');
     if (!entries.length) {
-        body.innerHTML = '<tr><td colspan="6" class="security-empty">No address is blocked</td></tr>';
+        body.innerHTML = '<tr><td colspan="7" class="security-empty">No address is blocked</td></tr>';
         return;
     }
     body.innerHTML = entries.map(e => `
         <tr>
             <td class="mono">${escapeHtml(e.ip)}</td>
+            ${securityLocationCell(e.ip)}
             <td class="security-ellipsis" title="${escapeHtml(e.reason || '')}">${escapeHtml(e.reason || '') || '&mdash;'}</td>
             <td class="security-ellipsis" title="${escapeHtml(e.blocked_by || '')}">${escapeHtml(e.blocked_by || '') || '&mdash;'}</td>
             <td>${formatRelativeTime(e.blocked_at)}</td>
@@ -735,6 +762,7 @@ async function openSecurityIp(ip) {
     const known = securityDetail && securityDetail.ips.find(i => i.ip === ip);
     const scope = securitySlice ? 'in this time slot' : 'in this window';
     document.getElementById('security-ip-modal-ip').textContent = ip;
+    document.getElementById('security-ip-modal-location').textContent = securityLocationText(ip);
     document.getElementById('security-ip-modal-summary').innerHTML = known ? securityIpSummary(known) : '';
     eventsBody.innerHTML = '<tr><td colspan="6" class="security-empty">Loading&hellip;</td></tr>';
     securityIpModalIp = ip;
@@ -747,7 +775,11 @@ async function openSecurityIp(ip) {
     const requestId = ++securityIpRequest;
     const data = await apiGet(`/security/ips/${encodeURIComponent(ip)}?${securityRangeParams()}`);
     if (requestId !== securityIpRequest) return;
-    if (data) setSecurityIpModalAction(ip, data.blocked, data.internal);
+    if (data) {
+        addSecurityLocations(data);
+        document.getElementById('security-ip-modal-location').textContent = securityLocationText(ip);
+        setSecurityIpModalAction(ip, data.blocked, data.internal);
+    }
     if (!data) {
         eventsBody.innerHTML = '<tr><td colspan="6" class="security-empty">Could not load the requests of this client</td></tr>';
         return;

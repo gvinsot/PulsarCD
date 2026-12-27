@@ -94,12 +94,29 @@ RUN bash scripts/static-checks.sh
 CMD ["bash", "scripts/dev.sh", "test"]
 
 # ============================================================================
+# Stage: geoip - GeoLite2 City database (city and country in the Security view)
+# ============================================================================
+FROM base AS geoip
+
+COPY scripts/fetch_geolite2.py ./scripts/fetch_geolite2.py
+# Changes on every build (build-push.sh exports PULSARCD_BUILD_ID, the compose
+# file passes it), so the layer cache never serves an old database. The echo
+# makes the RUN depend on it.
+ARG GEOIP_REFRESH=
+# The script only warns when the credentials are missing or the download fails.
+RUN --mount=type=secret,id=maxmind_account_id \
+    --mount=type=secret,id=maxmind_license_key \
+    echo "GeoLite2 refresh: ${GEOIP_REFRESH:-none}" && python scripts/fetch_geolite2.py /geoip
+
+# ============================================================================
 # Stage: production (default) - Run the application
 # ============================================================================
 FROM base AS production
 
 # Create non-root user
 RUN useradd -m -s /bin/bash appuser && chown -R appuser:appuser /app
+# Empty when the database could not be downloaded.
+COPY --from=geoip /geoip/ ./geoip/
 USER appuser
 
 # Expose port

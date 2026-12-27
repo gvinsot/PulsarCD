@@ -126,3 +126,31 @@ test('an endpoint opens the request explorer on it, within the focused slot', as
     assert.equal(last.get('path'), null);
     assert.equal(last.get('host'), 'a.io');
 });
+
+test('client locations show in the lists, the explorer and the client modal', async () => {
+    const locations = { '81.2.69.160': { city: 'London', country: 'United Kingdom', country_code: 'GB' },
+        '203.0.113.9': { city: null, country: 'France', country_code: 'FR' } };
+    const e = view({ requests: { limit: 500, locations,
+        events: [{ timestamp: '2026-10-23T10:20:00Z', event: 'request', client_ip: '203.0.113.9', status: 200 }] } });
+    e.context.addSecurityLocations({ locations });
+    e.context.addSecurityLocations(null);
+    const client = { ip: '81.2.69.160', score: 0, flags: [], top_hosts: [], top_paths: [] };
+    e.context.renderSecurityIps([client], 'in this window');
+    assert.match(e.get('security-ips-body').innerHTML, /London, United Kingdom/);
+    e.context.renderSecurityEndpoints([{ host: 'a.io', path: '/', flags: [], top_ips: [{ key: '81.2.69.160', count: 1 }] }], '');
+    assert.match(e.get('security-endpoints-body').innerHTML, /London, United Kingdom/);
+
+    await e.context.loadSecurityRequests();
+    assert.match(e.get('security-requests-body').innerHTML, />France</);
+
+    await e.context.openSecurityIp('81.2.69.160').catch(() => {});
+    assert.equal(e.get('security-ip-modal-location').textContent, 'London, United Kingdom');
+});
+
+test('the view says when the image has no location database', () => {
+    const e = view();
+    e.context.renderSecurity(overview({ geoip_available: false }), null);
+    assert.equal(e.get('security-geoip-missing').style.display, '');
+    e.context.renderSecurity(overview({ geoip_available: true }), null);
+    assert.equal(e.get('security-geoip-missing').style.display, 'none');
+});

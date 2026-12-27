@@ -95,6 +95,7 @@ always add up to the total above them.
 
 ### Security
 - **Attack Detection**: Client IPs and endpoints ranked from the Traefik access logs and Coraza WAF blocks - floods, scanners, credential probing - attack categories (injection, traversal, secrets, known exploits, WordPress, PHP, backups) with the probes that got a 2xx, and a request explorer; click a bar of the timeline to focus everything on that time slot
+- **Client Location**: City and country of every client IP, from the GeoLite2 City database downloaded into the image at each build (needs free MaxMind credentials, see [Locating client IPs](#locating-client-ips))
 - **Block at the Edge**: Refuse an address or CIDR range in Traefik, in front of the WAF, without redeploying anything
 
 ### Container Management
@@ -349,6 +350,7 @@ pulsarcd/
 │   ├── collector.py        # Legacy log/metrics collection service
 │   ├── config.py           # Configuration management (env vars)
 │   ├── docker_client.py    # Docker API client
+│   ├── geoip.py            # City and country of client IPs (GeoLite2)
 │   ├── github_service.py   # GitHub integration for stack deployment
 │   ├── host_client.py      # Unified host client interface
 │   ├── main.py             # Application entry point
@@ -952,6 +954,42 @@ are in `backend/security_analytics.py` (`ATTACK_CATEGORIES`).
 words in the URI, status (including WAF blocks and requests refused at the
 edge) and attack category. An endpoint, an attack row, one of its targets, a WAF
 rule or a client's *Explore requests* opens it on the matching requests.
+
+### Locating client IPs
+
+The Security view shows the city and country of each client IP. Lookups are
+local (`backend/geoip.py`), against the GeoLite2 City database that the image
+build downloads from MaxMind: no address is sent to a third party. MaxMind
+requires a free account:
+
+1. sign up for GeoLite2 at <https://www.maxmind.com/en/geolite2/signup> and
+   generate a license key;
+2. add both values to PulsarCD's `devops/.env.build` (**Build** tab of the
+   `.env` editor). They are BuildKit secrets, never stored in the image:
+
+   ```
+   MAXMIND_ACCOUNT_ID=123456
+   MAXMIND_LICENSE_KEY=...
+   ```
+
+3. rebuild.
+
+`scripts/build-push.sh` gives every build a new `PULSARCD_BUILD_ID`, which
+bypasses the layer cache so the database is downloaded again each time.
+GeoLite2 accounts are limited to 30 downloads a day. Without credentials, or
+when a download fails, the build logs a warning and goes on: the image then has
+no database and the view says that locations are unavailable.
+
+For a manual build:
+
+```bash
+docker build --build-arg GEOIP_REFRESH="$(date +%s)" \
+  --secret id=maxmind_account_id,env=MAXMIND_ACCOUNT_ID \
+  --secret id=maxmind_license_key,env=MAXMIND_LICENSE_KEY -t pulsarcd .
+```
+
+Locations are approximate, the city is often unknown (hosting providers), and
+blocked CIDR ranges are not located.
 
 ### Blocking a client at the edge
 

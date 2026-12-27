@@ -55,6 +55,9 @@ services:
       context: ..
       dockerfile: Dockerfile
       target: production
+      args:
+        # Unique per build: downloads the GeoLite2 database again each time.
+        GEOIP_REFRESH: ${PULSARCD_BUILD_ID:-}
     # Security: runs as root ONLY because /var/run/docker.sock is owned by
     # root:docker and the image has no matching docker group. Membership in the
     # Docker API is equivalent to root on the node, so this container is a
