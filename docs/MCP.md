@@ -89,7 +89,7 @@ Both servers accept two token types:
 | `test_stack` | Run the test suite for a stack |
 | `deploy_stack` | Deploy a stack to Docker Swarm. `qa=true` deploys to the isolated QA environment. This is also how you **roll back** (`tag=<previous tag>`) and how you **promote a QA build to production** |
 | `cancel_action` | Cancel a running build/test/deploy |
-| `set_transition_config` | Set the gate mode of one pipeline transition (`auto`, `auto_with_success`, `agent`, `manual`) and toggle the QA stage. An `agent` gate opens only on an explicit approval: an LLM error, an empty answer or an unreadable one blocks the transition. The mode set here is the only switch: no global setting skips the LLM |
+| `set_transition_config` | Set the gate mode of one pipeline transition (`auto`, `auto_with_success`, `agent`, `manual`) and toggle the QA stage. An `agent` gate opens only on an explicit approval: an LLM error, an empty, truncated, filtered, ambiguous or unreadable answer blocks the transition. The mode set here is the only switch: no global setting skips the LLM. If the state file cannot be written, the tool returns an error and the previous mode still applies |
 
 #### Operating what is already deployed
 

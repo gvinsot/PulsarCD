@@ -63,6 +63,11 @@ async def _evaluate(agent):
     ('{"approve": 1}', False),
     ('{"reason": "ok"}', False),
     ('{"result": {"approve": true}}', False),
+    ('{"approve": false, "approve": true, "reason": "ok"}', False),
+    ('{"approve": true, "approve": true}', False),
+    (f'{{"approve": false, "reason": "no"}}\n{APPROVE}', False),
+    (f'Decision: {{"approve": false}}\n{APPROVE}', False),
+    (f'{{"approve": false, "reason": "cut\n{APPROVE}', False),
     (f"{APPROVE}\nOnly if the migration is reverted first.", False),
 ])
 def test_parse_gate_decision(response, expected):
@@ -74,6 +79,28 @@ def test_parse_gate_decision(response, expected):
 async def test_final_approval_passes(agent):
     agent.session.post.return_value = FakeResponse(message={"content": APPROVE})
     assert await _evaluate(agent) == (True, "ok")
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "content_filter", None])
+async def test_incomplete_answer_is_not_a_decision(agent, finish_reason):
+    agent.session.post.return_value = FakeResponse(
+        message={"content": APPROVE}, finish_reason=finish_reason)
+    approved, reason = await _evaluate(agent)
+    assert approved is False
+    assert repr(finish_reason) in reason
+
+
+async def test_missing_finish_reason_is_not_a_decision(agent):
+    response = FakeResponse(message={"content": APPROVE})
+    del response._data["choices"][0]["finish_reason"]
+    agent.session.post.return_value = response
+    assert (await _evaluate(agent))[0] is False
+
+
+async def test_other_callers_still_get_a_truncated_answer(agent):
+    agent.session.post.return_value = FakeResponse(
+        message={"content": "partial analysis"}, finish_reason="length")
+    assert await agent._run_agent("system", "user") == "partial analysis"
 
 
 async def test_api_error_body_is_not_a_decision(agent):

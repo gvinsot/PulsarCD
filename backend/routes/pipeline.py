@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 
 from .. import run_history
 from .. import app_state, pipeline_runner
-from ..pipeline_state import CONVERGE_TIMEOUT_TRANSITIONS, normalize_converge_timeout
+from ..pipeline_state import CONVERGE_TIMEOUT_TRANSITIONS, PipelineStateWriteError, normalize_converge_timeout
 
 logger = structlog.get_logger()
 
@@ -157,7 +157,14 @@ async def set_transition_config(repo_name: str, transition: str, request: Reques
             return JSONResponse({"error": "converge_timeout must be a positive number of seconds"},
                                 status_code=400)
         cfg["converge_timeout"] = timeout
-    app_state.pipeline_state.set_transition_config(repo_name, transition, cfg)
+    try:
+        app_state.pipeline_state.set_transition_config(repo_name, transition, cfg)
+    except PipelineStateWriteError:
+        # Logged with its cause by the state manager.
+        return JSONResponse(
+            {"error": "Transition config not saved: the pipeline state could not be written. "
+                      "The previous config still applies."},
+            status_code=500)
     logger.info("Transition config updated", repo=repo_name, transition=transition,
                 mode=mode, qa_enabled=cfg.get("qa_enabled"),
                 converge_timeout=cfg.get("converge_timeout"))

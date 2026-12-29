@@ -13,6 +13,11 @@ Only a missing file starts an empty state.  A corrupt or unreadable one raises
 a PipelineStateError, which stops the backend from starting: carrying on empty
 would drop the "manual" gates holding production deploys back, and the next
 save would overwrite the file.
+
+A failed save of run progress is only logged. A failed save of a transition
+config raises PipelineStateWriteError and leaves the previous config in place:
+reporting an unsaved "manual" gate as saved would let the next restart bring
+automatic deploys back.
 """
 
 import json
@@ -23,7 +28,7 @@ from typing import Any, Dict, List, Optional
 
 import structlog
 
-from .durable_json import atomic_write_json
+from .durable_json import atomic_write_json, unique_object
 
 logger = structlog.get_logger()
 
@@ -73,14 +78,6 @@ def _validate_transition_configs(configs: Any) -> None:
                 raise ValueError(f"{path}.{key} is out of range")
 
 
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
-    """Reject duplicate keys before a later value can shadow a manual gate."""
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("duplicate key in pipeline state")
-    return obj
-
-
 def _reject_json_constant(value: str) -> None:
     # Python's JSON decoder also accepts NaN and infinities by default.
     raise ValueError(f"invalid JSON number: {value}")
@@ -116,7 +113,7 @@ INTERRUPTED_REASON = (
 
 
 class PipelineStateError(RuntimeError):
-    """The pipeline state file exists but could not be loaded."""
+    """The pipeline state file could not be loaded or saved."""
 
 
 class PipelineStateCorruptError(PipelineStateError):
@@ -125,6 +122,10 @@ class PipelineStateCorruptError(PipelineStateError):
 
 class PipelineStateReadError(PipelineStateError):
     """The file could not be read (permissions, failing volume, ...)."""
+
+
+class PipelineStateWriteError(PipelineStateError):
+    """The state could not be written; the previous file is intact."""
 
 
 class StageState:
@@ -407,7 +408,7 @@ class PipelineStateManager:
             # UnicodeDecodeError and JSONDecodeError are both ValueErrors.
             raw = json.loads(
                 content.decode("utf-8"),
-                object_pairs_hook=_unique_object,
+                object_pairs_hook=unique_object,
                 parse_constant=_reject_json_constant,
             )
             if not isinstance(raw, dict):
@@ -438,16 +439,29 @@ class PipelineStateManager:
                            repos=interrupted)
             self._save()
 
-    def _save(self):
-        # Atomic replace: a crash or full disk mid-write would otherwise leave a
-        # truncated file, which _load refuses. A failed save is logged, not
-        # raised: the previous file stays intact and the state in memory is
-        # written again by the next save.
+    def _write(self):
+        """Write the state atomically, or raise PipelineStateWriteError.
+
+        Without the atomic replace, a crash or full disk mid-write would leave
+        a truncated file, which _load refuses.
+        """
         try:
             payload = {repo: entry.to_dict() for repo, entry in self._state.items()}
             atomic_write_json(self._path, payload)
         except Exception as e:
             logger.error("Failed to save pipeline state", path=str(self._path), error=str(e))
+            raise PipelineStateWriteError(f"Cannot save pipeline state: {e}") from e
+
+    def _save(self):
+        """Best-effort save of run progress, which must not break the pipeline.
+
+        The previous file stays intact and the state in memory is written again
+        by the next save.
+        """
+        try:
+            self._write()
+        except PipelineStateWriteError:
+            pass  # logged by _write
 
     # ── Public API ──
 
@@ -641,13 +655,16 @@ class PipelineStateManager:
                      "platforms": str (version_to_build only, e.g. "linux/amd64,linux/arm64"),
                      "converge_timeout": int seconds (test_to_deploy / qa_to_deploy
                                          only, see resolve_converge_timeout)}
+
+        Raises:
+            PipelineStateWriteError: the config could not be saved; the
+                previous one stays in effect.
         """
         if transition not in _TRANSITION_OPTIONS:
             return
         mode = config.get("mode", "auto_with_success")
         if mode not in _TRANSITION_MODES:
             return
-        entry = self.get_or_create(repo_name)
         new_config: Dict[str, Any] = {"mode": mode}
         # test_to_deploy supports an optional QA-pre-deploy step
         if transition == "test_to_deploy":
@@ -666,8 +683,19 @@ class PipelineStateManager:
             timeout = normalize_converge_timeout(config.get("converge_timeout"))
             if timeout is not None:
                 new_config["converge_timeout"] = timeout
-        entry.transition_configs[transition] = new_config
-        self._save()
+        created = repo_name not in self._state
+        entry = self.get_or_create(repo_name)
+        previous = entry.transition_configs
+        entry.transition_configs = {**previous, transition: new_config}
+        try:
+            self._write()
+        except PipelineStateWriteError:
+            # Memory must match the file: a later save would otherwise apply a
+            # change the caller was told had failed.
+            entry.transition_configs = previous
+            if created:
+                del self._state[repo_name]
+            raise
 
     def get_transition_config(self, repo_name: str, transition: str) -> Dict[str, Any]:
         """Get per-project transition config, or empty dict if not set."""

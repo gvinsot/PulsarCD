@@ -17,7 +17,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from shared.clock import utcnow
 
 from . import run_history
-from .pipeline_state import CONVERGE_TIMEOUT_TRANSITIONS
+from .pipeline_state import CONVERGE_TIMEOUT_TRANSITIONS, PipelineStateWriteError
 
 logger = structlog.get_logger()
 
@@ -1245,7 +1245,14 @@ async def set_transition_config(
         if converge_timeout:
             config["converge_timeout"] = converge_timeout
 
-    pipeline_state.set_transition_config(repo_name, transition, config)
+    try:
+        pipeline_state.set_transition_config(repo_name, transition, config)
+    except PipelineStateWriteError:
+        # Logged with its cause by the state manager.
+        return json.dumps({
+            "error": "Transition config not saved: the pipeline state could not be "
+                     "written. The previous config still applies."
+        })
     logger.info("MCP transition config updated", repo=repo_name,
                 transition=transition, mode=mode, qa_enabled=config.get("qa_enabled"),
                 converge_timeout=config.get("converge_timeout"))

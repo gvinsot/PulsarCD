@@ -19,6 +19,7 @@ from backend.pipeline_state import (
     PipelineStateCorruptError,
     PipelineStateManager,
     PipelineStateReadError,
+    PipelineStateWriteError,
     StageState,
 )
 
@@ -271,6 +272,32 @@ class TestPersistence:
 
         mgr.set_skip_build("repo", True)
         assert _reload(data_dir).get("repo").to_dict() == mgr.get("repo").to_dict()
+
+    def test_failed_policy_save_raises_and_keeps_the_previous_policy(
+            self, mgr, data_dir, monkeypatch):
+        """An unsaved "manual" gate must not look saved until the next restart."""
+        from backend import durable_json
+
+        mgr.set_transition_config("repo", "test_to_deploy", {"mode": "auto"})
+
+        def _full(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(durable_json.os, "fsync", _full)
+            with pytest.raises(PipelineStateWriteError) as err:
+                mgr.set_transition_config("repo", "test_to_deploy", {"mode": "manual"})
+            with pytest.raises(PipelineStateWriteError):
+                mgr.set_transition_config("new", "test_to_deploy", {"mode": "manual"})
+        assert isinstance(err.value.__cause__, OSError)
+        assert "new" not in mgr
+        # A later save must not apply the refused change either.
+        mgr.set_skip_build("repo", True)
+        for state in (mgr, _reload(data_dir)):
+            assert state.get_transition_config("repo", "test_to_deploy")["mode"] == "auto"
+
+        mgr.set_transition_config("repo", "test_to_deploy", {"mode": "manual"})
+        assert _reload(data_dir).get_transition_config("repo", "test_to_deploy")["mode"] == "manual"
 
     def test_save_failure_is_logged_not_raised(self, mgr, data_dir, monkeypatch):
         """A full or read-only data volume must not break the pipeline itself."""

@@ -176,7 +176,9 @@ PulsarCD uses an **agent-based architecture** where lightweight agents run on ea
    count as corruption. Each configured transition must specify `auto`,
    `auto_with_success`, `agent` or `manual` as its mode. Repair or restore the
    file before restarting. Moving it away starts an empty state and removes
-   all manual deployment gates. Both files are owned by a single
+   all manual deployment gates. If a transition mode cannot be written to disk,
+   the change is refused with an error and the previous mode stays in effect.
+   Both files are owned by a single
    backend process, so the backend must keep running with `replicas: 1`: several
    replicas would each hold their own queue and overwrite each other's files.
 

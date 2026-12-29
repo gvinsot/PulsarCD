@@ -52,6 +52,7 @@ import structlog
 from shared.clock import utcnow
 
 from .config_file import PulsarConfig, tool_denial_reason
+from .durable_json import unique_object
 
 logger = structlog.get_logger()
 
@@ -948,7 +949,7 @@ class LLMAgent:
         - Preserves the system prompt, initial user message, and recent exchanges
 
         With ``require_final``, a run without a final answer (LLM error, step
-        limit) raises LLMRunError instead of returning a text describing it,
+        limit, output cut or filtered) raises LLMRunError instead of returning a text describing it,
         which a caller parsing a decision could mistake for the model's answer.
         """
         tools = await self._discover_tools()
@@ -1055,6 +1056,12 @@ class LLMAgent:
             # If no tool calls, the agent is done
             tool_calls = assistant_msg.get("tool_calls")
             if finish_reason != "tool_calls" and not tool_calls:
+                # "length", "content_filter" or no reason at all: the text may
+                # lack what the model was about to add.
+                if require_final and choice.get("finish_reason") != "stop":
+                    raise LLMRunError(
+                        "Incomplete LLM response "
+                        f"(finish_reason: {choice.get('finish_reason')!r})")
                 final_content = assistant_msg.get("content") or ""
                 if iteration == 0 and openai_tools:
                     logger.warning("LLM agent responded without calling any tools",
@@ -1421,7 +1428,8 @@ class LLMAgent:
             f'{{"approve": true, "reason": "..."}}\n'
             f"or\n"
             f'{{"approve": false, "reason": "..."}}\n'
-            f"The JSON must be the LAST line of your response."
+            f"The JSON must be the LAST line of your response. "
+            f"Write it only once: a response holding several decisions is refused."
         )
 
         compact_output = _build_error_output(stage_output)
@@ -1466,7 +1474,8 @@ class LLMAgent:
         """Extract the decision that must end the LLM response.
 
         Only a JSON object starting on its own line, closing the response
-        (Markdown fence aside) and holding a boolean ``approve`` counts.
+        (Markdown fence aside) and holding a boolean ``approve`` counts. It must
+        be the only decision: duplicate keys or an earlier ``approve`` are ambiguous.
         Everything else is a refusal.
         """
         text = re.sub(r"\s*```\s*$", "", (response or "").strip())
@@ -1475,9 +1484,11 @@ class LLMAgent:
 
         for start in re.finditer(r"^\{", text, re.MULTILINE):
             try:
-                decision = json.loads(text[start.start():])
+                decision = json.loads(text[start.start():], object_pairs_hook=unique_object)
             except ValueError:
                 continue
+            if re.search(r'"approve"\s*:', text[:start.start()]):
+                return False, f"Several decisions in the LLM response, transition blocked: {text[-300:]}"
             approved = decision.get("approve")
             if isinstance(approved, bool):
                 return approved, str(decision.get("reason") or "No reason provided")

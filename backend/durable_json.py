@@ -40,6 +40,18 @@ def atomic_write_json(path: Path, payload: Any, indent: int = 2) -> None:
     _fsync_directory(path.parent)
 
 
+def unique_object(pairs: list[tuple[str, Any]]) -> dict:
+    """``object_pairs_hook`` rejecting duplicate keys.
+
+    ``json`` keeps the last value by default, so a later key could silently
+    shadow a refusal or a manual gate.
+    """
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key in JSON object")
+    return obj
+
+
 def _fsync_directory(directory: Path) -> None:
     """Persist the rename itself: without it a power loss right after
     ``os.replace`` can bring back the previous file on some filesystems.
