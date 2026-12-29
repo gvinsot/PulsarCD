@@ -167,6 +167,9 @@ class ErrorHandlingConfig(BaseModel):
     # config.yml files keep loading with safe defaults.
     allowed_tools: List[str] = []
     allow_dangerous_tools: bool = False
+    # The built-in, human-confirmed tool has a separate chat-only opt-in.
+    # Unset preserves the existing policy on upgrades.
+    allow_chat_node_commands: Optional[bool] = None
     instructions: str = (
         "You are a DevOps agent for PulsarCD. You MUST use the available MCP "
         "tools to investigate errors.\n"

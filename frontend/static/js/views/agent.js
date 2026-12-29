@@ -31,6 +31,13 @@ async function loadInstructionsTab() {
     if (!config) return;
     const eh = config.error_handling || {};
     document.getElementById('settings-error-enabled').checked = eh.enabled !== false;
+    const commands = document.getElementById('settings-chat-node-commands');
+    const allowed = (eh.allowed_tools || []).map(name => name.trim()).filter(Boolean);
+    if (commands) {
+        commands.checked = (eh.allow_chat_node_commands ?? eh.allow_dangerous_tools ?? false) &&
+            (!allowed.length || allowed.includes('run_node_command'));
+        commands.defaultChecked = commands.checked;
+    }
     document.getElementById('settings-error-instructions').value = eh.instructions || '';
     document.getElementById('settings-error-build').value = eh.on_build_failure || '';
     document.getElementById('settings-error-test').value = eh.on_test_failure || '';
@@ -50,6 +57,16 @@ async function saveSettingsFromAgent() {
 
     config.error_handling = config.error_handling || {};
     config.error_handling.enabled = document.getElementById('settings-error-enabled').checked;
+    const commands = document.getElementById('settings-chat-node-commands');
+    const enabled = commands?.checked;
+    if (commands && enabled !== commands.defaultChecked) {
+        config.error_handling.allow_chat_node_commands = enabled;
+        const allowed = config.error_handling.allowed_tools || [];
+        if (enabled && allowed.some(name => name.trim()) &&
+            !allowed.some(name => name.trim() === 'run_node_command')) {
+            allowed.push('run_node_command');
+        }
+    }
     config.error_handling.instructions = document.getElementById('settings-error-instructions').value;
     config.error_handling.on_build_failure = document.getElementById('settings-error-build').value;
     config.error_handling.on_test_failure = document.getElementById('settings-error-test').value;
@@ -68,6 +85,12 @@ async function saveSettingsFromAgent() {
             body: JSON.stringify(config),
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        if (commands) commands.defaultChecked = enabled;
+        const notice = document.getElementById('chat-command-notice');
+        if (notice) {
+            notice.hidden = true;
+            notice.textContent = '';
+        }
         showNotification('success', 'Instructions saved');
     } catch (e) {
         showNotification('error', 'Failed to save: ' + (e.message || e));

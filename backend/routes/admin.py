@@ -234,19 +234,10 @@ async def admin_llm_test(request: Request):
     eh = app_state.llm_agent._error_handling
     system_prompt = (
         f"{eh.instructions}\n\n"
-        f"You are chatting with a DevOps user. You have access to MCP tools "
-        f"from PulsarCD (search_logs, list_containers, list_computers, "
-        f"get_log_metadata, get_action_status, list_stacks) "
-        f"and from PulsarTeam (create_task, etc.).\n"
-        f"Infrastructure-mutating tools (trigger_pipeline, build_stack, "
-        f"test_stack, deploy_stack, container_action, update_service_image, "
-        f"remove_service, remove_stack) are NOT available here: the platform "
-        f"policy refuses them unless error_handling.allow_dangerous_tools is "
-        f"enabled.\n"
-        f"Use the appropriate tools to answer questions. "
-        f"For example, if the user asks about errors, call search_logs. "
-        f"If they ask about container status, call list_containers.\n"
-        f"Respond concisely."
+        "You are chatting with a DevOps administrator. Only use the tools "
+        "provided with this request. Do not infer the availability of one tool "
+        "from the absence of another. Use search_logs for errors and "
+        "list_containers for container status when available. Respond concisely."
     )
 
     # Older clients expect a synchronous response and cannot approve commands.

@@ -95,6 +95,7 @@ class ChatRun:
         self.targets = targets
         self.id = secrets.token_urlsafe(24)
         self.tools: list[str] = []
+        self.command_notice: str | None = None
         self.status = "thinking"
         self.proposal: dict | None = None
         self.decision: asyncio.Future[bool] | None = None
@@ -103,6 +104,8 @@ class ChatRun:
 
     def snapshot(self) -> dict:
         data: dict = {"id": self.id, "status": self.status}
+        if self.command_notice:
+            data["command_notice"] = self.command_notice
         if self.status == "approval":
             data["proposal"] = self.proposal
         if self.status == "completed":
@@ -141,7 +144,7 @@ class ChatRun:
         return True
 
     async def invoke(self, args: dict, agent: LLMAgent) -> str:
-        if self.decision is not None or agent._tool_denial_reason(TOOL):
+        if self.decision is not None or agent.chat_command_denial():
             return "Command refused. Do not retry."
         if not isinstance(args, dict) or set(args) - {"container_id"} != {"node", "command"}:
             return "Expected node, command and optionally container_id."
@@ -171,7 +174,7 @@ class ChatRun:
             approved = False
         finally:
             self.proposal = None
-        if not approved or agent._tool_denial_reason(TOOL):
+        if not approved or agent.chat_command_denial():
             self.result = {"node": node, "error": "Not approved or no longer permitted. Nothing ran."}
         else:
             logger.info("Chat command approved", actor=self.owner, node=node, container=target.id, chat=self.id)

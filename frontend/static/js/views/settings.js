@@ -131,7 +131,12 @@ async function followChat(data, messages, thinking) {
     const path = '/' + encodeURIComponent(data.id);
     let shownResult = false;
     let failures = 0;
+    const notice = document.getElementById('chat-command-notice');
     while (true) {
+        if (notice && notice.textContent !== (data.command_notice || '')) {
+            notice.hidden = !data.command_notice;
+            notice.textContent = data.command_notice || '';
+        }
         if (data.status === 'approval' && !_chatDecision) {
             const { node, destination, command } = data.proposal;
             const card = document.createElement('div');

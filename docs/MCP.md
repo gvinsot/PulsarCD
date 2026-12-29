@@ -139,19 +139,23 @@ to track progress.
 
 The **AI Agent → Chat** tab has a built-in `run_node_command` tool. Neither MCP
 endpoint, automated error handling nor pipeline gates can call it. It is off
-by default. To enable it, edit the existing `error_handling` section in
-`/data/config.yml` and restart the backend. For example, a restricted list
-for diagnostics could be
+by default. In **AI Agent → Instructions**, check **Allow node commands in
+admin chat** and click **Save Instructions**. The next chat request uses the
+new setting immediately. The switch leaves MCP and automation permissions
+unchanged. If you have an explicit tool allowlist, enabling the switch adds
+`run_node_command` without removing the other entries.
 
-```yaml
-error_handling:
-  allow_dangerous_tools: true
-  allowed_tools: [run_node_command, list_computers, list_containers, search_logs]
-```
+For file-based configuration, set `error_handling.allow_chat_node_commands`
+to `true` in `/data/config.yml` and restart the backend. Include
+`run_node_command` in `error_handling.allowed_tools` if that list is nonempty.
+Leave `allow_dangerous_tools` off unless you also intend to enable privileged
+MCP actions. Older configurations without a chat setting inherit the previous
+`allow_dangerous_tools` value. Explicitly disabling node commands in the chat
+overrides that legacy setting.
 
-The switch **also affects automated MCP calls**. Keep an explicit list of the
-tools you intend to allow, including any existing tools you need. Leaving the
-list empty with the switch on allows all discovered MCP tools.
+After sending a message, the chat reports when the option is disabled, an
+allowlist excludes the tool, no agent is online, or the model endpoint
+rejected a request containing tools.
 
 For example, ask “Run `cat /proc/uptime` on worker-2”. The node must match
 an online agent ID (the node hostname in Swarm). The backend looks up the

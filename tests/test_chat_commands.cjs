@@ -24,7 +24,7 @@ for (const approve of [true, false]) {
     test(`chat waits for a decision, then polls without replaying it (approved=${approve})`, async () => {
         const input = element(), messages = element(), send = element();
         input.value = 'Run uptime on worker';
-        const elements = { 'llm-test-input': input, 'llm-test-messages': messages, 'llm-test-send': send };
+        const elements = { 'chat-command-notice': element(), 'llm-test-input': input, 'llm-test-messages': messages, 'llm-test-send': send };
         const proposal = { node: 'worker', destination: 'container stack_agent.1', command: 'uptime' };
         const result = approve ? { node: 'worker', container_id: 'a1b2', exit_code: 0, output: '<img src=x>' }
             : { node: 'worker', error: 'Nothing ran.' };
@@ -68,3 +68,48 @@ for (const approve of [true, false]) {
         assert.equal(send.disabled, false);
     });
 }
+
+test('chat shows the backend notice independently of the model response', async () => {
+    const notice = element();
+    const context = vm.createContext({ document: { getElementById: () => notice } });
+    vm.runInContext(source, context);
+    const data = { status: 'completed', response: 'Answer', command_notice: 'No node agent is online.' };
+    assert.equal(await context.followChat(data), 'Answer');
+    assert.equal(notice.textContent, data.command_notice);
+    assert.equal(notice.hidden, false);
+    await context.followChat({ status: 'completed' });
+    assert.equal(notice.hidden, true);
+});
+
+test('enabling chat commands preserves existing MCP permissions and other tools', async () => {
+    const agentSource = fs.readFileSync(path.join(__dirname, '../frontend/static/js/views/agent.js'), 'utf8');
+    for (const allowed of [[], ['list_containers']]) {
+        const fields = {};
+        const getElementById = id => fields[id] ||= element();
+        let config = { error_handling: { allowed_tools: allowed, allow_dangerous_tools: false } };
+        const context = vm.createContext({
+            API_BASE: '/api', authHeaders: () => ({}), document: { getElementById },
+            apiGet: async () => structuredClone(config),
+            showNotification: type => assert.equal(type, 'success'),
+            fetch: async (url, opts) => {
+                assert.equal(url, '/api/admin/config');
+                config = JSON.parse(opts.body);
+                return { ok: true };
+            },
+        });
+        vm.runInContext(agentSource, context);
+        await context.loadInstructionsTab();
+        const checkbox = getElementById('settings-chat-node-commands');
+        assert.equal(checkbox.checked, false);
+        checkbox.checked = true;
+        await context.saveSettingsFromAgent();
+        assert.equal(config.error_handling.allow_chat_node_commands, true);
+        assert.equal(config.error_handling.allow_dangerous_tools, false);
+        assert.deepEqual(config.error_handling.allowed_tools, allowed.length ? [...allowed, 'run_node_command'] : []);
+        await context.loadInstructionsTab();
+        assert.equal(checkbox.checked, true);
+        checkbox.checked = false;
+        await context.saveSettingsFromAgent();
+        assert.equal(config.error_handling.allow_chat_node_commands, false);
+    }
+});

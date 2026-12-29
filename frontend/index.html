@@ -2091,6 +2091,7 @@
                     <div class="modal-body agent-modal-body">
                         <!-- Chat Tab -->
                         <div class="agent-panel" id="agent-panel-chat">
+                            <p id="chat-command-notice" class="settings-section-desc" role="status" hidden></p>
                             <div class="llm-test-messages" id="llm-test-messages"></div>
                             <div class="llm-test-input">
                                 <input type="text" id="llm-test-input" placeholder="Ask the agent... (e.g. 'list tools', 'check container health', 'what errors occurred recently?')" autocomplete="off" />
@@ -2112,6 +2113,13 @@
                                         <input type="checkbox" id="settings-error-enabled" />
                                         Enable LLM error handling
                                     </label>
+                                </div>
+                                <div class="settings-field">
+                                    <label class="settings-toggle-label">
+                                        <input type="checkbox" id="settings-chat-node-commands" aria-describedby="chat-command-help" />
+                                        Allow node commands in admin chat
+                                    </label>
+                                    <p class="settings-section-desc" id="chat-command-help">Each command requires confirmation. Output goes to the configured AI model. Enabling this adds run_node_command to any existing tool allowlist. Automated actions keep their current permissions.</p>
                                 </div>
                                 <div class="settings-field">
                                     <label>General instructions</label>

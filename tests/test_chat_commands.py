@@ -18,7 +18,7 @@ from backend.llm_agent import LLMAgent, _UNTRUSTED_BEGIN
 
 def _agent(tmp_path, enabled=True):
     config = PulsarConfig(mcp_servers=[])
-    config.error_handling.allow_dangerous_tools = enabled
+    config.error_handling.allow_chat_node_commands = enabled
     config.error_handling.allowed_tools = [TOOL]
     agent = LLMAgent(config, data_dir=str(tmp_path))
     return agent
@@ -88,6 +88,10 @@ def test_chat_command_round_trip(client, auth_headers, tmp_path, monkeypatch):
     assert pending["proposal"] == {"node": "worker", "command": "uptime",
                                     "destination": "container stack_agent.1 [123456789abc]"}
     tool = session.post.call_args.kwargs["json"]["tools"][0]["function"]
+    prompt = session.post.call_args.kwargs["json"]["messages"][0]["content"]
+    assert "Infrastructure-mutating tools" not in prompt
+    assert "run_node_command" in prompt
+    assert not agent._error_handling.allow_dangerous_tools
     assert tool["name"] == TOOL
     assert tool["parameters"]["properties"]["node"]["enum"] == ["worker"]
     assert not agent._tools_cache
@@ -144,7 +148,7 @@ async def test_declined_expired_or_revoked_approval_never_queues(tmp_path):
     args = {"node": "worker", "command": "uptime"}
     with patch("backend.chat_commands.resolve_container", return_value=_container()), \
             patch("backend.chat_commands.run_on_agent") as run:
-        for case in ("decline", "expire", "revoke"):
+        for case in ("decline", "expire", "revoke", "disable"):
             agent = _agent(tmp_path)
             chat = ChatRun("admin", {"worker"})
             if case == "expire":
@@ -158,6 +162,8 @@ async def test_declined_expired_or_revoked_approval_never_queues(tmp_path):
                         break
                 if case == "revoke":
                     agent._error_handling.allowed_tools = ["list_computers"]
+                if case == "disable":
+                    agent._error_handling.allow_chat_node_commands = False
                 assert chat.decide(case != "decline")
                 await pending
             assert not chat.decide(True)
@@ -224,3 +230,59 @@ async def test_timeout_removes_pending_command():
         await queue.get_pending_actions("worker")
         assert "timeout" in (await run_on_agent("worker", "abc", "uptime"))["error"]
         assert not await queue.get_pending_actions("worker")
+
+
+def test_chat_setting_is_live_and_does_not_authorize_mcp(client, auth_headers, tmp_path, monkeypatch):
+    agent = LLMAgent(PulsarConfig(mcp_servers=[]), data_dir=str(tmp_path))
+    monkeypatch.setattr(app_state, "llm_agent", agent)
+    monkeypatch.setattr(app_state.settings, "data_dir", str(tmp_path))
+    monkeypatch.setattr(app_state.settings, "pulsar_config", PulsarConfig(mcp_servers=[]))
+    assert agent.chat_command_denial()
+    config = client.get("/api/admin/config", headers=auth_headers).json()
+    config["error_handling"]["allow_chat_node_commands"] = True
+    assert client.put("/api/admin/config", json=config, headers=auth_headers).status_code == 200
+    assert agent.chat_command_denial() is None
+    for name in (TOOL, "deploy_stack", "container_action", "run_command"):
+        assert agent._tool_denial_reason(name)
+    config["error_handling"]["allowed_tools"] = ["list_containers"]
+    assert client.put("/api/admin/config", json=config, headers=auth_headers).status_code == 200
+    assert "allowed_tools" in agent.chat_command_denial()
+
+
+def test_existing_installations_retain_access_unless_explicitly_disabled(tmp_path):
+    agent = LLMAgent(PulsarConfig(mcp_servers=[]), data_dir=str(tmp_path))
+    agent._error_handling.allow_dangerous_tools = True
+    assert agent.chat_command_denial() is None
+    agent._error_handling.allow_chat_node_commands = False
+    assert agent.chat_command_denial()
+
+
+async def test_chat_explains_unavailable_commands(tmp_path):
+    for enabled, nodes, expected in [(False, {"worker"}, "Instructions"), (True, set(), "online")]:
+        agent = _agent(tmp_path, enabled)
+        session = MagicMock()
+        session.post.return_value = _reply({"content": "Answer"})
+        agent._get_session = AsyncMock(return_value=session)
+        chat = ChatRun("admin", nodes)
+        await agent._run_agent("system", "start", chat=chat)
+        assert expected in chat.snapshot()["command_notice"]
+        payload = session.post.call_args.kwargs["json"]
+        assert expected in payload["messages"][0]["content"]
+        assert "tools" not in payload
+
+
+async def test_model_rejecting_tools_surfaces_a_notice(tmp_path):
+    agent = _agent(tmp_path)
+    session = MagicMock()
+    rejected = _reply({})
+    rejected.status = 400
+    rejected.text = AsyncMock(return_value="Bad request")
+    session.post.side_effect = [rejected, _reply({"content": "Answer"})]
+    agent._get_session = AsyncMock(return_value=session)
+    chat = ChatRun("admin", {"worker"})
+    await agent._run_agent("system", "start", chat=chat)
+    assert "HTTP 400" in chat.snapshot()["command_notice"]
+    payload = session.post.call_args.kwargs["json"]
+    assert "tools" not in payload
+    assert "call the built-in" not in payload["messages"][0]["content"]
+    assert "HTTP 400" in payload["messages"][0]["content"]
