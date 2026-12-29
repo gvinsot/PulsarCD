@@ -242,7 +242,7 @@ async def _notify_stage_failure(stage: str, action: BackgroundAction, version: O
 async def _passes_gate(transition: str, repo_name: str, version: Optional[str], output: str,
                        default_mode: str = "auto_with_success",
                        manual_reason: str = "Manual transition — waiting for user approval") -> bool:
-    """Whether a pipeline may cross ``transition`` after a successful stage.
+    """Whether a pipeline may cross ``transition``.
 
     "auto" and "auto_with_success" always pass; the decision of the other
     modes ("manual", "agent") is recorded in the pipeline state.
@@ -522,26 +522,53 @@ def _sha_already_handled(state: dict, sha: str) -> bool:
     return sha == state.get("last_sha") or sha in state.get("seen_shas", ())
 
 
+def _describe_commits(sha: str, untagged_data: dict) -> str:
+    """What the version->build gate judges: no stage has produced output yet."""
+    lines = [f"New head commit: {sha}"]
+    latest_tag = (untagged_data.get("latest_tag") or {}).get("name")
+    if latest_tag:
+        lines.append(f"Latest tag: {latest_tag}")
+    for commit in untagged_data.get("untagged_commits") or []:
+        title = str(commit.get("message") or "").partition("\n")[0]
+        lines.append(f"Untagged commit {str(commit.get('sha', ''))[:7]}: {title}")
+    return "\n".join(lines)
+
+
 async def _auto_build_commit(owner: str, name: str, ssh_url: str, sha: str,
                              untagged_data: dict, old_sha: Optional[str] = None,
                              source: str = "poller") -> bool:
     """Build ``sha``, the new head of ``name``'s default branch.
 
     The single auto-build path shared by the poller and the push webhook: it
-    honours the version->build gate, advances ``last_sha``, auto-tags untagged
-    commits and hands over to ``_trigger_pipeline``, whose build lock
-    de-duplicates concurrent triggers.  Callers have checked that ``sha`` is
+    advances ``last_sha``, honours the version->build gate (every mode, through
+    ``_passes_gate``), auto-tags untagged commits and hands over to
+    ``_trigger_pipeline``, whose build lock de-duplicates concurrent triggers.  Callers have checked that ``sha`` is
     new and that no build is running.  Returns True if a pipeline started.
     """
     state = app_state._auto_build_state.setdefault(name, {"building": False})
     untagged_count = len(untagged_data.get("untagged_commits", []))
     state["untagged_commits"] = untagged_count
 
-    _vb_cfg = app_state.pipeline_state.get_transition_config(name, "version_to_build")
-    _vb_mode = _vb_cfg.get("mode", "auto_with_success") if _vb_cfg else "auto_with_success"
-    if _vb_mode == "manual":
-        logger.info("Auto-build skipped (version→build set to manual)", repo=name, source=source)
-        _advance_last_sha(state, sha)
+    # Claim the commit before the gate: an agent decision takes a while, and
+    # neither the poller nor the webhook may pick the same commit up meanwhile.
+    _advance_last_sha(state, sha)
+    if not await _passes_gate("version_to_build", name, None,
+                              _describe_commits(sha, untagged_data),
+                              manual_reason="Manual transition — waiting for a user to start the build"):
+        logger.info("Auto-build skipped by the version→build gate", repo=name, sha=sha[:7], source=source)
+        return False
+    if state.get("last_sha") != sha:
+        logger.info("Auto-build skipped, a newer commit arrived during the gate",
+                    repo=name, sha=sha[:7], source=source)
+        return False
+    if state.get("building"):
+        # A build started during the gate: hand the commit back to the poller,
+        # which evaluates it again once the lock is released.
+        logger.info("Auto-build deferred, a pipeline is already running",
+                    repo=name, sha=sha[:7], source=source)
+        if old_sha:
+            state["last_sha"] = old_sha
+        state["recheck"] = True
         return False
 
     logger.info("New commit detected, triggering pipeline",
@@ -550,9 +577,6 @@ async def _auto_build_commit(owner: str, name: str, ssh_url: str, sha: str,
                 new_sha=sha[:7],
                 untagged=untagged_count,
                 source=source)
-    # Advance last_sha so the next poll iteration doesn't re-evaluate
-    # the same commit. The actual build lock is owned by _trigger_pipeline.
-    _advance_last_sha(state, sha)
 
     latest_tag_info = untagged_data.get("latest_tag")
     if untagged_count > 0:

@@ -209,7 +209,7 @@ def webhook(client, monkeypatch):
     monkeypatch.setattr(pipeline_runner, "_trigger_pipeline", trigger)
 
     ps = MagicMock()
-    ps.get_transition_config = MagicMock(return_value=None)
+    ps.get_transition_config = MagicMock(return_value={})
     monkeypatch.setattr(app_state, "pipeline_state", ps)
 
     state = {}

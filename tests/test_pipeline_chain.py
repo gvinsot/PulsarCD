@@ -846,6 +846,80 @@ class TestAutoBuildPoller:
         poller.trigger.assert_not_awaited()
         assert app_state._auto_build_state["app"]["last_sha"] == "sha1"
 
+    @staticmethod
+    def _push(world):
+        def push(i):
+            world.pushed_at, world.sha, world.untagged = "t1", "sha1", 1
+        return push
+
+    async def test_agent_version_to_build_approval_builds(self, poller):
+        poller.env.state.set_transition_config("app", "version_to_build", {"mode": "agent"})
+        await poller.run(polls=3, between=self._push(poller.world))
+        poller.env.llm.evaluate_gate.assert_awaited_once()
+        transition, repo, _version, commits = poller.env.llm.evaluate_gate.await_args.args
+        assert (transition, repo) == ("version_to_build", "app")
+        assert "sha1" in commits
+        poller.trigger.assert_awaited_once_with("app", SSH, version="1.0.6", tag="v1.0.6")
+
+    async def test_agent_version_to_build_rejection_neither_tags_nor_builds(self, poller):
+        poller.env.state.set_transition_config("app", "version_to_build", {"mode": "agent"})
+        poller.env.llm.evaluate_gate.return_value = (False, "unreviewed commit")
+        await poller.run(polls=3, between=self._push(poller.world))
+        # Decided once, not on every poll
+        poller.env.llm.evaluate_gate.assert_awaited_once()
+        poller.gh.create_tag.assert_not_awaited()
+        poller.trigger.assert_not_awaited()
+        gate = poller.env.state.get("app").gates[-1]
+        assert (gate.transition, gate.approved, gate.reason) == (
+            "version_to_build", False, "unreviewed commit")
+
+    async def test_agent_version_to_build_without_llm_does_not_build(self, poller, monkeypatch):
+        poller.env.state.set_transition_config("app", "version_to_build", {"mode": "agent"})
+        monkeypatch.setattr(app_state, "llm_agent", None)
+        await poller.run(polls=2, between=self._push(poller.world))
+        poller.gh.create_tag.assert_not_awaited()
+        poller.trigger.assert_not_awaited()
+
+    @pytest.mark.parametrize("config", [{"mode": "invalid"}, {"mode": None}, {"multi_arch": True}, [], None])
+    async def test_invalid_version_to_build_policy_does_not_build(self, poller, config):
+        poller.env.state.get_or_create("app").transition_configs["version_to_build"] = config
+        await poller.run(polls=2, between=self._push(poller.world))
+        poller.env.llm.evaluate_gate.assert_not_awaited()
+        poller.gh.create_tag.assert_not_awaited()
+        poller.trigger.assert_not_awaited()
+
+    async def test_commit_superseded_during_the_gate_is_not_built(self, poller):
+        poller.env.state.set_transition_config("app", "version_to_build", {"mode": "agent"})
+
+        async def decide(*args):
+            pipeline_runner._advance_last_sha(app_state._auto_build_state["app"], "sha2")
+            return True, "ok"
+
+        poller.env.llm.evaluate_gate.side_effect = decide
+        await poller.run(polls=2, between=self._push(poller.world))
+        poller.gh.create_tag.assert_not_awaited()
+        poller.trigger.assert_not_awaited()
+
+    async def test_build_started_during_the_gate_defers_the_commit(self, poller):
+        poller.env.state.set_transition_config("app", "version_to_build", {"mode": "agent"})
+        push = self._push(poller.world)
+
+        async def decide(*args):
+            if poller.env.llm.evaluate_gate.await_count == 1:
+                app_state._auto_build_state["app"]["building"] = True
+            return True, "ok"
+
+        def step(i):
+            if i == 0:
+                push(i)
+            elif i == 1:  # nothing was tagged while the other build ran
+                poller.gh.create_tag.assert_not_awaited()
+                app_state._auto_build_state["app"]["building"] = False
+
+        poller.env.llm.evaluate_gate.side_effect = decide
+        await poller.run(polls=3, between=step)
+        poller.trigger.assert_awaited_once_with("app", SSH, version="1.0.6", tag="v1.0.6")
+
     async def test_unchanged_pushed_at_skips_per_repo_calls(self, poller):
         await poller.run(polls=4)
         assert poller.world.repo_calls == 1

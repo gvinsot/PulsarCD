@@ -1370,10 +1370,12 @@ class LLMAgent:
         """Evaluate whether the pipeline should proceed to the next stage.
 
         Args:
-            transition: "build_to_test" or "test_to_deploy"
+            transition: "version_to_build", "build_to_test", "test_to_deploy"
+                or "qa_to_deploy"
             repo_name: Repository name
             version: Current version/tag
-            stage_output: Output logs from the completed stage
+            stage_output: Output logs from the completed stage (the commits to
+                build for "version_to_build")
 
         Returns:
             (approved, reason) tuple. approved=True means proceed.
