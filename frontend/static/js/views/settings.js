@@ -154,10 +154,10 @@ async function followChat(data, messages, thinking) {
             _chatDecision = null;
         }
         if (data.command_result && !shownResult) {
-            const { node, error, exit_code, output, truncated } = data.command_result;
+            const { node, container_id, error, exit_code, output, truncated } = data.command_result;
             const result = document.createElement('div');
             result.className = 'llm-test-msg tool-call';
-            result.textContent = `${node} · ` + (error ||
+            result.textContent = `${node}${container_id ? " / " + container_id : ""} · ` + (error ||
                 `exit ${exit_code ?? 'unknown'}\n${output}${truncated ? '\n[output truncated]' : ''}`);
             messages.insertBefore(result, thinking);
             messages.scrollTop = messages.scrollHeight;
@@ -166,7 +166,7 @@ async function followChat(data, messages, thinking) {
         if (data.status === 'failed') throw new Error('Chat failed or timed out.');
         if (!data.status || data.status === 'completed') return data.response;
         thinking.textContent = data.status === 'approval' ? 'Waiting for your approval'
-            : data.status === 'running' ? 'Running command' : 'Thinking';
+            : data.status === 'running' ? 'Waiting for the node agent' : 'Thinking';
         await new Promise(resolve => setTimeout(resolve, 1000));
         if (_chatDecision && _chatDecision.approved !== null) {
             const approved = _chatDecision.approved;

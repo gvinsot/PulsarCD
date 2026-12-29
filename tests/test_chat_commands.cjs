@@ -25,8 +25,8 @@ for (const approve of [true, false]) {
         const input = element(), messages = element(), send = element();
         input.value = 'Run uptime on worker';
         const elements = { 'llm-test-input': input, 'llm-test-messages': messages, 'llm-test-send': send };
-        const proposal = { node: 'worker', destination: 'ops@worker:22', command: 'uptime' };
-        const result = approve ? { node: 'worker', exit_code: 0, output: '<img src=x>' }
+        const proposal = { node: 'worker', destination: 'container stack_agent.1', command: 'uptime' };
+        const result = approve ? { node: 'worker', container_id: 'a1b2', exit_code: 0, output: '<img src=x>' }
             : { node: 'worker', error: 'Nothing ran.' };
         const replies = [
             { status: 'thinking' }, { status: 'approval', proposal },
@@ -45,7 +45,7 @@ for (const approve of [true, false]) {
             setTimeout(resolve) {
                 const card = messages.children.find(el => el.children.length);
                 if (card) {
-                    assert.match(card.textContent, /ops@worker:22.*\nuptime/);
+                    assert.match(card.textContent, /container stack_agent.1.*\nuptime/);
                     for (const button of [card.children[approve ? 0 : 1], ...card.children]) {
                         context[button.dataset.click](...JSON.parse(button.dataset.args));
                     }
@@ -62,6 +62,7 @@ for (const approve of [true, false]) {
         assert.equal(calls.length, 5);
         assert.equal(messages.children.length, 3);
         assert.equal(messages.children[1].innerHTML, undefined);
+        if (approve) assert.match(messages.children[1].textContent, /worker \/ a1b2/);
         assert.ok(messages.children[1].textContent.includes(approve ? result.output : result.error));
         assert.equal(messages.children[2].innerHTML, 'Done');
         assert.equal(send.disabled, false);

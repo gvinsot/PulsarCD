@@ -48,7 +48,7 @@ class MCPServerConfig(BaseModel):
 # no safety net here: "trigger_pipeline", "cancel_action", "container_action",
 # "set_transition_config" and "*_stack_env" match none of them.
 DANGEROUS_TOOL_NAMES: List[str] = [
-    # SSH is only available to interactive, confirmed admin chats.
+    # Node exec is only available to interactive, confirmed admin chats.
     "run_node_command",
     # PulsarCD no longer exposes an MCP shell, but the name stays denied: the
     # agent also talks to MCP servers this repository does not control, and

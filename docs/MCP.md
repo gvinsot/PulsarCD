@@ -135,7 +135,7 @@ lists together.
 background and return an `action_id`. Use `get_action_status` / `get_action_logs`
 to track progress.
 
-### SSH commands in the admin chat
+### Node commands in the admin chat
 
 The **AI Agent → Chat** tab has a built-in `run_node_command` tool. Neither MCP
 endpoint, automated error handling nor pipeline gates can call it. It is off
@@ -153,20 +153,29 @@ The switch **also affects automated MCP calls**. Keep an explicit list of the
 tools you intend to allow, including any existing tools you need. Leaving the
 list empty with the switch on allows all discovered MCP tools.
 
-Ask e.g. “Run `uptime` on worker-2”. Targets are the names of SSH entries in
-`PULSARCD_HOSTS`, the primary `PULSARCD_GITHUB__SSH_HOST` address, and labels
-in `PULSARCD_GITHUB__BUILD_HOSTS`. Explicit SSH entries take precedence. A
-Swarm node discovered only via Docker needs its own SSH entry. There is no
-fallback to the manager or the backend container.
+For example, ask “Run `cat /proc/uptime` on worker-2”. The node must match
+an online agent ID (the node hostname in Swarm). The backend looks up the
+running container in Docker inventory. By default it requires a single
+`pulsarcd-agent` container on that node. To target an application container,
+specify its exact `container_id` from `list_containers`. The chat shows the
+node, container name, ID and command for approval.
 
-Check the destination, SSH account and exact command before approving. The
-command has that account's privileges. Do not request secrets. The model
-receives up to 32 KiB of combined output after best-effort credential masking.
+Only the selected agent picks up the `exec` action via `/api/agent/actions`.
+It runs the command through `/bin/sh` inside that container using the local
+Docker socket and posts the outcome to `/api/agent/result`. The command sees
+the container's filesystem, permissions and installed tools. It has no host
+shell. There is no SSH or fallback execution on the manager. Treat the agent
+container as sensitive because it has access to the Docker socket. Use
+per-agent authentication keys to isolate agents.
+
 Each turn allows one non-interactive command. Approval expires after two
-minutes. The chat polls for the result for slow commands, with a ten-minute
-SSH timeout. A timeout or disconnect does not prove the remote process stopped.
-Closing the page does not cancel an approved command. Results are held in the
-backend process for five minutes after the chat finishes and disappear on restart.
+minutes. Interactive actions stay in memory and are never replayed on restart.
+The agent has a five-minute Docker exec timeout. The chat waits up to ten
+minutes including queueing and reporting. Closing the page does not cancel
+an approved command. An interrupted or timed-out exec may still be running.
+Do not request secrets. The model receives up to 32 KiB of combined output
+after best-effort credential masking. Chat results expire five minutes after
+completion or on backend restart.
 
 ## Client Configuration Examples
 

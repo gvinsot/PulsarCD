@@ -28,6 +28,9 @@ replica A never sees an action queued on replica B) and they would overwrite
 each other's file on a shared volume.  The stack therefore runs the backend
 with ``replicas: 1``.
 
+Interactive chat execs are memory-only. They have no consumer after a restart
+and their command arguments should not be written to the data volume.
+
 Action results are deliberately *not* written to disk: ``get_env`` and
 ``exec`` outputs can carry secrets, and the only consumer of a result is the
 in-process ``wait_for_action`` caller, which does not survive a restart anyway.
@@ -43,7 +46,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import structlog
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from shared.clock import utcnow
 
@@ -98,6 +101,8 @@ class Action(BaseModel):
     agent_id: str
     type: ActionType
     payload: Dict[str, Any]
+    # Interactive commands must never be persisted or replayed after a restart.
+    interactive: bool = Field(default=False, exclude=True)
     status: ActionStatus = ActionStatus.PENDING
     created_at: datetime
     started_at: Optional[datetime] = None
@@ -215,7 +220,7 @@ class ActionsQueue:
             "saved_at": utcnow().isoformat(),
             "actions": [
                 a.model_dump(mode="json", exclude={"result"})
-                for a in self._actions.values()
+                for a in self._actions.values() if not a.interactive
             ],
             "agents": [a.model_dump(mode="json") for a in self._agents.values()],
         }
@@ -256,6 +261,8 @@ class ActionsQueue:
         agent_id: str,
         action_type: ActionType,
         payload: Dict[str, Any],
+        *,
+        interactive: bool = False,
     ) -> Action:
         """Create a new action for an agent."""
         async with self._lock:
@@ -265,6 +272,7 @@ class ActionsQueue:
                 agent_id=agent_id,
                 type=action_type,
                 payload=payload,
+                interactive=interactive,
                 status=ActionStatus.PENDING,
                 created_at=now,
             )
@@ -281,6 +289,22 @@ class ActionsQueue:
             )
 
             return action
+
+    async def interactive_exec(
+        self, agent_id: str, container_id: str, command: List[str], timeout: float,
+    ) -> Optional[Action]:
+        """Run an in-memory exec. The chat owns its lifetime after pickup."""
+        action = await self.create_action(
+            agent_id, ActionType.EXEC, {"container_id": container_id, "command": command},
+            interactive=True,
+        )
+        try:
+            return await self.wait_for_action(action.id, timeout)
+        finally:
+            # A cancelled/expired chat must not leave a deliverable command behind.
+            async with self._lock:
+                self._actions.pop(action.id, None)
+                self._waiters.pop(action.id, None)
 
     async def get_pending_actions(self, agent_id: str) -> List[Action]:
         """Get pending actions for an agent and mark them as in_progress."""
@@ -305,6 +329,7 @@ class ActionsQueue:
                     changed = True
                     if now - action.created_at > self._action_timeout:
                         self._finish(action, ActionStatus.EXPIRED, REASON_EXPIRED, now)
+                        self._waiters[action.id].set()
                         continue
 
                     # Mark as in_progress and return
@@ -313,7 +338,7 @@ class ActionsQueue:
                     pending.append(action)
 
                 # Also check in_progress actions for timeout
-                elif action.status == ActionStatus.IN_PROGRESS:
+                elif action.status == ActionStatus.IN_PROGRESS and not action.interactive:
                     if action.started_at and now - action.started_at > self._action_timeout:
                         self._finish(action, ActionStatus.EXPIRED, REASON_TIMED_OUT, now)
                         changed = True

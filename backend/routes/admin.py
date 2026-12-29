@@ -16,7 +16,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request
 
 from .. import app_state
-from ..chat_commands import ChatRun, ssh_targets
+from ..chat_commands import ChatRun, online_nodes
 
 logger = structlog.get_logger()
 
@@ -254,7 +254,7 @@ async def admin_llm_test(request: Request):
         agent = app_state.llm_agent
         if len(agent.chats.tasks) >= 8 or len(agent.chats.runs) >= 128:
             raise HTTPException(status_code=429, detail="Too many active or recent chats")
-        chat = ChatRun(_chat_owner(request), ssh_targets(app_state.settings))
+        chat = ChatRun(_chat_owner(request), await online_nodes())
         agent.chats.start(agent, chat, system_prompt, user_message)
         return chat.snapshot()
 

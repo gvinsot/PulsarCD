@@ -9,11 +9,12 @@ from typing import TYPE_CHECKING
 
 import structlog
 
+from . import app_state
+from .actions_queue import ActionStatus
 from .background_tasks import TaskSet
-from .build_hosts import parse_build_hosts
-from .config import HostConfig
+from .config import find_swarm_manager
+from .models import ContainerInfo, ContainerStatus
 from .run_history import redact_secrets, strip_ansi
-from .ssh_client import SSHClient
 
 if TYPE_CHECKING:
     from .llm_agent import LLMAgent
@@ -25,57 +26,71 @@ COMMAND_SECONDS = 600
 OUTPUT_BYTES = 32768
 
 
-def ssh_targets(settings) -> dict[str, HostConfig]:
-    """Only operator-configured SSH endpoints. A Docker client runs shells locally."""
-    targets = {h.name: h for h in settings.hosts if h.mode == "ssh"}
-    github = settings.github
-    endpoints = parse_build_hosts(github.build_hosts)
-    if github.ssh_host:
-        endpoints.insert(0, (github.ssh_host, github.ssh_host))
-    for label, address in endpoints:
-        targets.setdefault(label, HostConfig(
-            name=label, hostname=address, username=github.ssh_user,
-            port=github.ssh_port, ssh_key_path=github.ssh_key_path,
-            ssh_known_hosts_path=github.ssh_known_hosts_path,
-        ))
-    return targets
+async def online_nodes() -> set[str]:
+    queue = app_state.actions_queue
+    return {a.agent_id for a in await queue.get_agents() if await queue.is_agent_online(a.agent_id)}
 
 
-async def run_ssh(target: HostConfig, command: str) -> dict:
-    """One dedicated channel. Drain both streams without buffering unlimited output."""
-    import asyncssh
+async def resolve_container(node: str, container_id: str | None) -> ContainerInfo | None:
+    """Read Docker inventory only. Never route a command through the manager."""
+    manager = find_swarm_manager(app_state.settings.hosts)
+    if manager and manager.mode == "docker":
+        client = app_state.collector.clients.get(manager.name)
+        if client is None or not hasattr(client, "get_all_swarm_containers"):
+            return None
+        containers = (await client.get_all_swarm_containers()).get(node, [])
+    else:
+        client = app_state.collector.clients.get(node)
+        if not client or client.config.mode != "docker":
+            return None
+        containers = await client.get_containers()
 
-    client = SSHClient(target)
-    try:
-        conn = await client.connect()
-        if conn is None:
-            raise RuntimeError("SSH required")
-        async with conn.create_process(command, encoding=None, stderr=asyncssh.STDOUT) as proc:
-            proc.stdin.write_eof()
-            output = bytearray()
-            truncated = False
-            try:
-                while data := await proc.stdout.read(8192):
-                    room = OUTPUT_BYTES - len(output)
-                    output.extend(data[:room])
-                    truncated |= len(data) > room
-                await proc.wait_closed()
-            except asyncio.CancelledError:
-                proc.terminate()
-                raise
-            return {
-                "exit_code": proc.exit_status,
-                "output": redact_secrets(strip_ansi(output.decode("utf-8", "replace"))),
-                "truncated": truncated,
-            }
-    finally:
-        await client.close()
+    matches = []
+    for container in containers:
+        if container.host != node or container.status != ContainerStatus.RUNNING:
+            continue
+        if container_id is not None:
+            if container.id == container_id:
+                matches.append(container)
+        elif container.image.rsplit("/", 1)[-1].split("@")[0].split(":")[0] == "pulsarcd-agent":
+            matches.append(container)
+    return matches[0] if len(matches) == 1 else None
+
+
+async def run_on_agent(node: str, container_id: str, command: str) -> dict:
+    queue = app_state.actions_queue
+    if not await queue.is_agent_online(node):
+        return {"error": "Node agent offline. Nothing ran."}
+    # The existing exec protocol reports Docker transport success, not the
+    # process exit code. Keep the approved command as one positional argument.
+    marker = "PULSARCD_EXIT_" + secrets.token_hex(16) + "="
+    argv = ["/bin/sh", "-c", '/bin/sh -c "$1" 2>&1; printf "\\n%s%d" "$2" "$?"',
+            "chat", command, marker]
+    action = await queue.interactive_exec(node, container_id, argv, timeout=COMMAND_SECONDS)
+    if not action or action.status in (ActionStatus.PENDING, ActionStatus.IN_PROGRESS):
+        return {"error": "Agent timeout. Outcome unknown. Do not retry."}
+    if action.reason:
+        return {"error": action.reason}
+    raw = action.result or ""
+    if not action.success:
+        return {"error": "Agent exec failed: " + redact_secrets(strip_ansi(raw[:1024]))}
+    output, sep, code = raw.rpartition("\n" + marker)
+    # The Go client trims leading whitespace, including our newline on empty output.
+    if not sep and raw.startswith(marker):
+        output, sep, code = raw.partition(marker)
+    known = bool(sep and code.isascii() and code.isdigit() and len(code) <= 3)
+    data = (output if known else raw).encode("utf-8")
+    return {
+        "exit_code": int(code) if known else None,
+        "output": redact_secrets(strip_ansi(data[:OUTPUT_BYTES].decode("utf-8", "replace"))),
+        "truncated": not known or len(data) > OUTPUT_BYTES,
+    }
 
 
 class ChatRun:
     """Transient, owner-scoped state. The browser only decides on a stored proposal."""
 
-    def __init__(self, owner: str, targets: dict[str, HostConfig]):
+    def __init__(self, owner: str, targets: set[str]):
         self.owner = owner
         self.targets = targets
         self.id = secrets.token_urlsafe(24)
@@ -100,8 +115,10 @@ class ChatRun:
         return {"type": "function", "function": {
             "name": TOOL,
             "description": (
-                "Propose one non-interactive SSH command only when the admin explicitly "
+                "Propose one non-interactive /bin/sh command only when the admin explicitly "
                 "requests it on a specific node. Never guess a node or substitute another. "
+                "Runs inside the PulsarCD agent container by default, not the host OS. "
+                "Only specify container_id for an explicitly requested container on that node. "
                 "The admin must confirm. Wait for the result, then report the exit code "
                 "and summarize the output. Do not request secrets or bypass pipeline gates."
             ),
@@ -109,6 +126,7 @@ class ChatRun:
                 "type": "object",
                 "properties": {
                     "node": {"type": "string", "enum": sorted(self.targets)},
+                    "container_id": {"type": "string", "description": "Optional exact ID from list_containers"},
                     "command": {"type": "string", "maxLength": 512},
                 },
                 "required": ["node", "command"],
@@ -125,17 +143,25 @@ class ChatRun:
     async def invoke(self, args: dict, agent: LLMAgent) -> str:
         if self.decision is not None or agent._tool_denial_reason(TOOL):
             return "Command refused. Do not retry."
-        if not isinstance(args, dict) or set(args) != {"node", "command"}:
-            return "Expected node and command only."
+        if not isinstance(args, dict) or set(args) - {"container_id"} != {"node", "command"}:
+            return "Expected node, command and optionally container_id."
         node, command = args["node"], args["command"]
         if not isinstance(node, str) or node not in self.targets:
-            return "Unknown SSH node. Ask for a configured node, never substitute another."
+            return "Unknown or offline agent. Never substitute another node."
         if (not isinstance(command, str) or not command.strip() or len(command) > 512
                 or not command.isprintable() or command != redact_secrets(command)):
             return "Expected one printable command without credentials (max 512 characters)."
 
-        target = self.targets[node]
-        destination = f"{target.username}@{target.hostname}:{target.port}"
+        container_id = args.get("container_id")
+        if "container_id" in args and (not isinstance(container_id, str) or not container_id):
+            return "Expected an exact container ID."
+        try:
+            target = await asyncio.wait_for(resolve_container(node, container_id), timeout=20)
+        except Exception:
+            return "Docker inventory unavailable. Nothing ran."
+        if target is None:
+            return "No unique running container on that node. Ask for an exact ID from list_containers."
+        destination = f"container {target.name} [{target.id}]"
         self.proposal = {"node": node, "destination": destination, "command": command}
         self.decision = asyncio.get_running_loop().create_future()
         self.status = "approval"
@@ -148,14 +174,12 @@ class ChatRun:
         if not approved or agent._tool_denial_reason(TOOL):
             self.result = {"node": node, "error": "Not approved or no longer permitted. Nothing ran."}
         else:
-            logger.info("Chat command approved", actor=self.owner, node=node, chat=self.id)
+            logger.info("Chat command approved", actor=self.owner, node=node, container=target.id, chat=self.id)
             try:
-                result = await asyncio.wait_for(run_ssh(target, command), COMMAND_SECONDS)
-            except asyncio.TimeoutError:
-                result = {"error": "SSH timeout. Remote outcome unknown. Do not retry."}
+                result = await run_on_agent(node, target.id, command)
             except Exception as exc:
-                result = {"error": f"SSH failed ({type(exc).__name__}). Outcome unknown. Do not retry."}
-            self.result = {"node": node, **result}
+                result = {"error": f"Agent request failed ({type(exc).__name__}). Outcome unknown. Do not retry."}
+            self.result = {"node": node, "container_id": target.id, **result}
         self.status = "thinking"
         logger.info("Chat command finished", actor=self.owner, node=node, chat=self.id,
                     exit_code=self.result.get("exit_code"), error=self.result.get("error"))
