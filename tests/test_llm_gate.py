@@ -68,6 +68,21 @@ async def _evaluate(agent):
     (f'{{"approve": false, "reason": "no"}}\n{APPROVE}', False),
     (f'Decision: {{"approve": false}}\n{APPROVE}', False),
     (f'{{"approve": false, "reason": "cut\n{APPROVE}', False),
+    # Escaped keys: json decodes them to "approve"
+    (f'{{"app\\u0072ove": false, "reason": "no"}}\n{APPROVE}', False),
+    (f'{{"\\u0061\\u0070\\u0070\\u0072\\u006F\\u0076\\u0065" : false}}\n{APPROVE}', False),
+    (f'{{"app\\u0072ove": false, "reason": "cut\n{APPROVE}', False),
+    ('{"app\\u0072ove": false, "approve": true}', False),
+    ('{"app\\u0072ove": true, "reason": "ok"}', True),
+    # Other spellings of an earlier decision
+    (f"{{'approve': false}}\n{APPROVE}", False),
+    (f"**Approve**: false\n{APPROVE}", False),
+    # Contradiction inside the final object
+    ('{"approve": true, "details": {"approve": false}}', False),
+    ('{"approve": true, "steps": [{"app\\u0072ove": false}]}', False),
+    ('{"approve": true, "Approve": false}', False),
+    # Mentions that are not a decision
+    (f"I approve this change; auto-approve: off.\n{{}}\n{APPROVE}", True),
     (f"{APPROVE}\nOnly if the migration is reverted first.", False),
 ])
 def test_parse_gate_decision(response, expected):
@@ -101,6 +116,15 @@ async def test_other_callers_still_get_a_truncated_answer(agent):
     agent.session.post.return_value = FakeResponse(
         message={"content": "partial analysis"}, finish_reason="length")
     assert await agent._run_agent("system", "user") == "partial analysis"
+
+
+async def test_escaped_refusal_before_an_approval_blocks(agent):
+    refusal = '{"app\\u0072ove": false, "reason": "no"}'
+    assert json.loads(refusal)["approve"] is False
+    agent.session.post.return_value = FakeResponse(message={"content": f"{refusal}\n{APPROVE}"})
+    approved, reason = await _evaluate(agent)
+    assert approved is False
+    assert "Several decisions" in reason
 
 
 async def test_api_error_body_is_not_a_decision(agent):

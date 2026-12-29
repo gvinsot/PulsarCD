@@ -1475,19 +1475,32 @@ class LLMAgent:
 
         Only a JSON object starting on its own line, closing the response
         (Markdown fence aside) and holding a boolean ``approve`` counts. It must
-        be the only decision: duplicate keys or an earlier ``approve`` are ambiguous.
+        be the only decision: duplicate keys and any other ``approve``, before
+        the object or nested in it, are ambiguous.
         Everything else is a refusal.
         """
         text = re.sub(r"\s*```\s*$", "", (response or "").strip())
         if not text:
             return False, "Empty LLM response, transition blocked"
 
+        approve_keys = 0
+
+        def count_approve_keys(pairs: List[Tuple[str, Any]]) -> dict:
+            nonlocal approve_keys
+            approve_keys += sum(key.strip().lower() == "approve" for key, _ in pairs)
+            return unique_object(pairs)
+
         for start in re.finditer(r"^\{", text, re.MULTILINE):
+            approve_keys = 0
             try:
-                decision = json.loads(text[start.start():], object_pairs_hook=unique_object)
+                decision = json.loads(text[start.start():], object_pairs_hook=count_approve_keys)
             except ValueError:
                 continue
-            if re.search(r'"approve"\s*:', text[:start.start()]):
+            # An earlier decision may be malformed, so it is searched as text,
+            # once the escapes that can spell a letter in a JSON key are decoded.
+            before = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), text[:start.start()])
+            earlier = re.search(r"(?<![\w-])approve[\s\"'`*]*:", before, re.IGNORECASE)
+            if earlier or approve_keys > 1:
                 return False, f"Several decisions in the LLM response, transition blocked: {text[-300:]}"
             approved = decision.get("approve")
             if isinstance(approved, bool):
