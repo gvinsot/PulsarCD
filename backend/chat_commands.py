@@ -24,6 +24,7 @@ TOOL = "run_node_command"
 APPROVAL_SECONDS = 120
 COMMAND_SECONDS = 600
 OUTPUT_BYTES = 32768
+MAX_CHAT_TURNS = 8
 
 
 async def online_nodes() -> set[str]:
@@ -101,6 +102,14 @@ class ChatRun:
         self.decision: asyncio.Future[bool] | None = None
         self.result: dict | None = None
         self.response = ""
+        self.history: list[tuple[str, str]] = []
+        self.command_context = ""
+
+    def remember(self, message: str) -> None:
+        """Keep bounded text for a same-owner follow-up, never raw exec results or approvals."""
+        user = redact_secrets(message)[:1500]
+        answer = self.command_context + redact_secrets(self.response)[:1000]
+        self.history = [*self.history, (user, answer)][-MAX_CHAT_TURNS:]
 
     def snapshot(self) -> dict:
         data: dict = {"id": self.id, "status": self.status}
@@ -120,7 +129,11 @@ class ChatRun:
             "description": (
                 "Propose one non-interactive /bin/sh command only when the admin explicitly "
                 "requests it on a specific node. Never guess a node or substitute another. "
-                "Runs inside the PulsarCD agent container by default, not the host OS. "
+                "Runs in the PulsarCD agent container by default. Its Docker CLI uses "
+                "the selected node's Docker socket. Other shell commands see the container. "
+                "For Docker disk usage use docker system df. For an explicit dangling-image "
+                "prune request propose docker image prune --force for human review. "
+                "Never expand that request to all unused images, volumes or system prune. "
                 "Only specify container_id for an explicitly requested container on that node. "
                 "The admin must confirm. Wait for the result, then report the exit code "
                 "and summarize the output. Do not request secrets or bypass pipeline gates."
@@ -164,8 +177,16 @@ class ChatRun:
             return "Docker inventory unavailable. Nothing ran."
         if target is None:
             return "No unique running container on that node. Ask for an exact ID from list_containers."
+        # Docker cannot ask for interactive input on this exec channel. Show
+        # the exact non-interactive form BEFORE approval, never rewrite it after.
+        if container_id is None and command.strip() == "docker image prune":
+            command = "docker image prune --force"
         destination = f"container {target.name} [{target.id}]"
         self.proposal = {"node": node, "destination": destination, "command": command}
+        if command.strip() in ("docker image prune --force", "docker image prune -f"):
+            self.proposal["warning"] = (
+                "This removes dangling images on the node. Docker will not ask again."
+            )
         self.decision = asyncio.get_running_loop().create_future()
         self.status = "approval"
         try:
@@ -183,6 +204,16 @@ class ChatRun:
             except Exception as exc:
                 result = {"error": f"Agent request failed ({type(exc).__name__}). Outcome unknown. Do not retry."}
             self.result = {"node": node, "container_id": target.id, **result}
+            if (container_id is None and result.get("exit_code") == 127
+                    and "docker: not found" in result.get("output", "")):
+                self.command_notice = (
+                    f"The agent container on {node} lacks the Docker CLI. "
+                    "Rebuild and redeploy the pulsarcd-agent image on that node."
+                )
+            self.command_context = (
+                f"Previous attempt on {node} in {target.id}, exit {result.get('exit_code', 'unknown')}: "
+                f"{command}\n"
+            )
         self.status = "thinking"
         logger.info("Chat command finished", actor=self.owner, node=node, chat=self.id,
                     exit_code=self.result.get("exit_code"), error=self.result.get("error"))
@@ -204,6 +235,7 @@ class ChatRuns:
         try:
             chat.response = await asyncio.wait_for(
                 agent._run_agent(prompt, message, chat=chat), timeout=1200)
+            chat.remember(message)
             chat.status = "completed"
             # Do not persist the requested command or its output in agent history.
             if TOOL in chat.tools:

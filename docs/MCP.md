@@ -157,6 +157,14 @@ After sending a message, the chat reports when the option is disabled, an
 allowlist excludes the tool, no agent is online, or the model endpoint
 rejected a request containing tools.
 
+Within a chat, a follow-up like “and on server-d?” can refer to an earlier
+request. The browser sends the previous completed chat ID. The backend checks
+the administrator identity, then includes up to eight recent turns within the
+model's context budget. It refreshes online nodes and permissions on every
+turn. An approval is valid for one proposal only. **Clear** starts a fresh
+conversation. The in-memory link expires after five minutes of inactivity
+or a backend restart.
+
 For example, ask “Run `cat /proc/uptime` on worker-2”. The node must match
 an online agent ID (the node hostname in Swarm). The backend looks up the
 running container in Docker inventory. By default it requires a single
@@ -171,6 +179,17 @@ the container's filesystem, permissions and installed tools. It has no host
 shell. There is no SSH or fallback execution on the manager. Treat the agent
 container as sensitive because it has access to the Docker socket. Use
 per-agent authentication keys to isolate agents.
+
+To use Docker commands, rebuild and roll out the **agent** image from
+`Dockerfile.agent` on all nodes as well as the backend and web UI. The
+agent image includes the Docker CLI and uses the existing local socket.
+Verify the rollout with “Run `docker system df` on server-d”. An older
+agent image can return exit 127 even though its Go poller can reach Docker.
+
+For an explicit `docker image prune` request in the default agent container,
+chat presents `docker image prune --force` for approval because the exec
+channel has no interactive input. This removes dangling images. The option
+skips Docker's own prompt. Check the node and command before approving.
 
 Each turn allows one non-interactive command. Approval expires after two
 minutes. Interactive actions stay in memory and are never replayed on restart.

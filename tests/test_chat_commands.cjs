@@ -25,7 +25,8 @@ for (const approve of [true, false]) {
         const input = element(), messages = element(), send = element();
         input.value = 'Run uptime on worker';
         const elements = { 'chat-command-notice': element(), 'llm-test-input': input, 'llm-test-messages': messages, 'llm-test-send': send };
-        const proposal = { node: 'worker', destination: 'container stack_agent.1', command: 'uptime' };
+        const proposal = { node: 'worker', destination: 'container stack_agent.1', command: 'uptime',
+            warning: 'Review this command' };
         const result = approve ? { node: 'worker', container_id: 'a1b2', exit_code: 0, output: '<img src=x>' }
             : { node: 'worker', error: 'Nothing ran.' };
         const replies = [
@@ -46,6 +47,7 @@ for (const approve of [true, false]) {
                 const card = messages.children.find(el => el.children.length);
                 if (card) {
                     assert.match(card.textContent, /container stack_agent.1.*\nuptime/);
+                    assert.match(card.textContent, /Review this command/);
                     for (const button of [card.children[approve ? 0 : 1], ...card.children]) {
                         context[button.dataset.click](...JSON.parse(button.dataset.args));
                     }
@@ -112,4 +114,52 @@ test('enabling chat commands preserves existing MCP permissions and other tools'
         await context.saveSettingsFromAgent();
         assert.equal(config.error_handling.allow_chat_node_commands, false);
     }
+});
+
+test('follow-ups use only the last completed chat ID and Clear starts fresh', async () => {
+    const input = element(), messages = element(), calls = [];
+    const elements = { 'llm-test-input': input, 'llm-test-messages': messages,
+        'llm-test-send': element(), 'chat-command-notice': element() };
+    const context = vm.createContext({
+        API_BASE: '/api', authHeaders: () => ({}), simpleMarkdown: s => s,
+        document: { createElement: element, getElementById: id => elements[id] },
+        fetch: async (url, opts) => {
+            calls.push(JSON.parse(opts.body));
+            return { ok: true, json: async () => ({ id: 'turn-' + calls.length,
+                status: 'completed', response: 'OK' }) };
+        },
+    });
+    vm.runInContext(source, context);
+    for (const text of ['Check server-d', 'And now?', 'Try again', 'Fresh start']) {
+        if (text === 'Fresh start') context.clearLLMChat();
+        input.value = text;
+        await context.sendLLMTest();
+    }
+    assert.deepEqual(calls.map(c => c.previous_chat_id), [undefined, 'turn-1', 'turn-2', undefined]);
+    assert.deepEqual(calls[1], { message: 'And now?', background: true, previous_chat_id: 'turn-1' });
+});
+
+test('expired context clears the reference without resubmitting the command', async () => {
+    const input = element(), messages = element(), calls = [];
+    const elements = { 'llm-test-input': input, 'llm-test-messages': messages,
+        'llm-test-send': element(), 'chat-command-notice': element() };
+    const context = vm.createContext({
+        API_BASE: '/api', authHeaders: () => ({}), simpleMarkdown: s => s,
+        document: { createElement: element, getElementById: id => elements[id] },
+        fetch: async (url, opts) => {
+            calls.push(JSON.parse(opts.body));
+            if (calls.length === 2) return { ok: false, status: 404, json: async () => ({}) };
+            return { ok: true, json: async () => ({ id: 'one', status: 'completed', response: 'OK' }) };
+        },
+    });
+    vm.runInContext(source, context);
+    input.value = 'Check server-d';
+    await context.sendLLMTest();
+    input.value = 'Try again';
+    await context.sendLLMTest();
+    assert.equal(calls.length, 2);
+    assert.match(messages.children.at(-1).textContent, /expired/);
+    input.value = 'New question';
+    await context.sendLLMTest();
+    assert.equal(calls[2].previous_chat_id, undefined);
 });

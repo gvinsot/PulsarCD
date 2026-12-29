@@ -103,9 +103,17 @@ async function testLLMConnection() {
 
 let _llmTestBusy = false;
 let _chatDecision = null;
+let _previousChatId = null;
 
 function clearLLMChat() {
-    if (!_llmTestBusy) document.getElementById('llm-test-messages').innerHTML = '';
+    if (_llmTestBusy) return;
+    _previousChatId = null;
+    document.getElementById('llm-test-messages').innerHTML = '';
+    const notice = document.getElementById('chat-command-notice');
+    if (notice) {
+        notice.hidden = true;
+        notice.textContent = '';
+    }
 }
 
 function decideNodeCommand(id, approved) {
@@ -123,7 +131,13 @@ async function chatRequest(path, body) {
         cache: 'no-store'
     });
     const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+    if (!response.ok) {
+        if (response.status === 404 && body?.previous_chat_id) {
+            _previousChatId = null;
+            throw new Error('Chat context expired. Nothing ran. Send a new request with the node and operation.');
+        }
+        throw new Error(data.detail || `HTTP ${response.status}`);
+    }
     return data;
 }
 
@@ -138,10 +152,11 @@ async function followChat(data, messages, thinking) {
             notice.textContent = data.command_notice || '';
         }
         if (data.status === 'approval' && !_chatDecision) {
-            const { node, destination, command } = data.proposal;
+            const { node, destination, command, warning } = data.proposal;
             const card = document.createElement('div');
             card.className = 'llm-test-msg tool-call';
             card.textContent = `Run on ${node} (${destination})?\n${command}\nOutput will be sent to the configured AI model.\n`;
+            if (warning) card.textContent += warning + '\n';
             for (const [label, approved] of [['Run command', true], ['Decline', false]]) {
                 const button = document.createElement('button');
                 button.className = 'btn btn-sm ' + (approved ? 'btn-primary' : 'btn-secondary');
@@ -217,8 +232,11 @@ async function sendLLMTest() {
     input.disabled = true;
 
     try {
-        const data = await chatRequest('', { message: text, background: true });
+        const body = { message: text, background: true };
+        if (_previousChatId) body.previous_chat_id = _previousChatId;
+        const data = await chatRequest('', body);
         const response = await followChat(data, messages, thinking);
+        _previousChatId = data.id || null;
         const reply = document.createElement('div');
         reply.className = 'llm-test-msg assistant';
         reply.innerHTML = simpleMarkdown(response || '(empty response)');

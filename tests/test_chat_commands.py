@@ -98,6 +98,8 @@ def test_chat_command_round_trip(client, auth_headers, tmp_path, monkeypatch):
     other = {"Authorization": "Bearer " + create_token(
         "boss@example.com", secret, 1, role="admin", auth_source="google")}
     assert client.get(url, headers=other).status_code == 404
+    follow_up = {"message": "try again", "background": True, "previous_chat_id": start["id"]}
+    assert client.post("/api/admin/llm-test", headers=auth_headers, json=follow_up).status_code == 409
     decision = url + "/decision"
     assert client.post(decision, headers=other, json={"approved": True}).status_code == 404
     for invalid in [{"approved": "false"}, {"approved": True, "command": "other"}]:
@@ -286,3 +288,87 @@ async def test_model_rejecting_tools_surfaces_a_notice(tmp_path):
     assert "tools" not in payload
     assert "call the built-in" not in payload["messages"][0]["content"]
     assert "HTTP 400" in payload["messages"][0]["content"]
+
+
+def test_followup_uses_only_completed_same_owner_chat(client, auth_headers, tmp_path, monkeypatch):
+    agent = _agent(tmp_path)
+    session = MagicMock()
+    session.post.side_effect = [
+        _reply({"content": "Quel nœud ?"}),
+        _reply({"content": "Je vérifie server-d."}),
+        _reply({"content": "Terminé"}),
+    ]
+    agent._get_session = AsyncMock(return_value=session)
+    monkeypatch.setattr(app_state, "llm_agent", agent)
+    monkeypatch.setattr(app_state, "actions_queue", ActionsQueue())
+    url = "/api/admin/llm-test"
+
+    def send(message, previous=None):
+        body = {"message": message, "background": True, "previous_chat_id": previous}
+        response = client.post(url, headers=auth_headers, json=body)
+        assert response.status_code == 200
+        chat_id = response.json()["id"]
+        _poll(client, url + "/" + chat_id, auth_headers, "completed")
+        return chat_id
+
+    first = send("Vérifie l’espace Docker. TOKEN=hidden")
+    other = {"Authorization": "Bearer " + create_token(
+        "boss@example.com", app_state.settings.auth.jwt_secret, 1, role="admin", auth_source="google")}
+    follow_up = {"message": "et maintenant ?", "previous_chat_id": first, "background": True}
+    assert client.post(url, headers=other, json=follow_up).status_code == 404
+    assert client.post(url, headers=auth_headers, json={**follow_up, "previous_chat_id": []}).status_code == 400
+    second = send("sur server-d", first)
+    send("et maintenant ?", second)
+    messages = session.post.call_args.kwargs["json"]["messages"]
+    assert [m["role"] for m in messages[:6]] == ["system", "user", "assistant", "user", "assistant", "user"]
+    assert "Docker" in messages[1]["content"] and "hidden" not in messages[1]["content"]
+    assert "Quel nœud" in messages[2]["content"]
+    assert "server-d" in messages[3]["content"]
+    assert all(_UNTRUSTED_BEGIN in m["content"] for m in messages[1:5])
+    assert messages[5]["content"] == "et maintenant ?"
+    assert not any("tool_calls" in m for m in messages[:6])
+
+
+async def test_image_prune_requires_fresh_approval_and_shows_exact_command(tmp_path):
+    agent = _agent(tmp_path)
+    args = {"node": "server-d", "command": "docker image prune"}
+    target = _container()
+    target.host = "server-d"
+    with patch("backend.chat_commands.resolve_container", return_value=target), \
+            patch("backend.chat_commands.run_on_agent") as run:
+        run.return_value = {"exit_code": 127, "output": "/bin/sh: docker: not found"}
+        previous = ChatRun("admin", {"server-d"})
+        for approved in (True, False):
+            chat = ChatRun("admin", {"server-d"})
+            chat.history = previous.history.copy()
+            task = asyncio.create_task(chat.invoke(args, agent))
+            for _ in range(10):
+                await asyncio.sleep(0)
+                if chat.decision is not None:
+                    break
+            assert chat.status == "approval"
+            assert chat.proposal["command"] == "docker image prune --force"
+            assert "dangling images" in chat.proposal["warning"]
+            if approved:
+                run.assert_not_awaited()
+            assert chat.decide(approved)
+            await task
+            run.assert_awaited_once_with("server-d", target.id, "docker image prune --force")
+            if approved:
+                assert "redeploy" in chat.snapshot()["command_notice"]
+                chat.remember("Libère de la place sur server-d")
+                assert "exit 127" in chat.history[-1][1]
+                assert "docker: not found" not in chat.history[-1][1]
+                previous = chat
+            else:
+                assert "Nothing ran" in chat.result["error"]
+
+
+def test_chat_memory_is_bounded():
+    chat = ChatRun("admin", set())
+    for i in range(12):
+        chat.response = "r" * 5000
+        chat.remember(f"{i} " + "q" * 5000)
+    assert len(chat.history) == 8
+    assert chat.history[0][0].startswith("4 ")
+    assert all(len(q) <= 1500 and len(a) <= 1000 for q, a in chat.history)

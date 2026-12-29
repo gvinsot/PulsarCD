@@ -246,6 +246,14 @@ async def admin_llm_test(request: Request):
         if len(agent.chats.tasks) >= 8 or len(agent.chats.runs) >= 128:
             raise HTTPException(status_code=429, detail="Too many active or recent chats")
         chat = ChatRun(_chat_owner(request), await online_nodes())
+        previous_id = body.get("previous_chat_id")
+        if previous_id is not None:
+            if not isinstance(previous_id, str) or not previous_id:
+                raise HTTPException(status_code=400, detail="Invalid previous chat ID")
+            previous = _owned_chat(previous_id, request)
+            if previous.status != "completed":
+                raise HTTPException(status_code=409, detail="Previous chat has not completed")
+            chat.history = previous.history.copy()
         agent.chats.start(agent, chat, system_prompt, user_message)
         return chat.snapshot()
 

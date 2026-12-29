@@ -52,6 +52,12 @@ ENV LD_LIBRARY_PATH="/opt/rocm/lib:/opt/rocm/lib64${LD_LIBRARY_PATH:+:$LD_LIBRAR
 # NVIDIA GPU: nvidia-smi is injected at runtime by the NVIDIA Container Toolkit.
 # No install needed here — just ensure NVIDIA_VISIBLE_DEVICES is set in docker-compose.
 
+# The Go poller uses the Engine API directly. Confirmed chat commands also
+# need the CLI on PATH inside this target-platform container. Use the existing
+# local socket, without starting a second daemon or mounting the host root.
+COPY --from=docker:29.10.2-cli /usr/local/bin/docker /usr/local/bin/docker
+RUN docker --version && docker image prune --help >/dev/null
+
 COPY --from=build /out/pulsarcd-agent /usr/local/bin/pulsarcd-agent
 
 # Environment variables (override at runtime)
