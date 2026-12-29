@@ -16,7 +16,9 @@ from backend.pipeline_state import (
     _MAX_LOG_LINES,
     GateDecision,
     PipelineEntry,
+    PipelineStateCorruptError,
     PipelineStateManager,
+    PipelineStateReadError,
     StageState,
 )
 
@@ -152,13 +154,68 @@ class TestPersistence:
         raw = json.loads(_state_file(data_dir).read_text(encoding="utf-8"))
         assert raw["répo"]["stages"]["build"]["last_log"] == ["échec ✗"]
 
-    def test_corrupt_file_starts_fresh_instead_of_crashing(self, data_dir):
-        _state_file(data_dir).write_text("{not json", encoding="utf-8")
-        mgr = PipelineStateManager(data_dir=str(data_dir))
-        assert list(mgr.items()) == []
-        # And the next write replaces the corrupt file with a valid one
-        mgr.set_skip_build("repo", False)
-        assert "repo" in json.loads(_state_file(data_dir).read_text(encoding="utf-8"))
+    @pytest.mark.parametrize("content", [
+        b"",
+        b"{not json",
+        b'{"repo": {"stages": {',
+        b"\xff\xfe\x00",
+        b"null",
+        b"[]",
+        b'{"repo": null}',
+        b'{"repo": {"stages": {"build": "success"}}}',
+        b'{"repo": {"gates": 3}}',
+    ], ids=["empty", "invalid", "truncated", "not-utf8", "null", "list",
+            "null-entry", "bad-stage", "bad-gates"])
+    def test_corrupt_file_is_refused_and_left_untouched(self, data_dir, content):
+        _state_file(data_dir).write_bytes(content)
+        with pytest.raises(PipelineStateCorruptError, match="pipeline_state.json"):
+            _reload(data_dir)
+        assert _state_file(data_dir).read_bytes() == content
+
+    def test_unreadable_file_is_an_io_error_not_an_absent_file(self, mgr, data_dir, monkeypatch):
+        mgr.set_transition_config("repo", "test_to_deploy", {"mode": "manual"})
+        before = _state_file(data_dir).read_bytes()
+
+        def _denied(self):
+            raise PermissionError(13, "Permission denied")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(data_dir), "read_bytes", _denied)
+            with pytest.raises(PipelineStateReadError) as err:
+                _reload(data_dir)
+        assert isinstance(err.value.__cause__, PermissionError)
+        assert _state_file(data_dir).read_bytes() == before
+
+    def test_failed_load_does_not_register_the_singleton(self, data_dir):
+        """A retry must load the repaired file, not reuse an empty manager."""
+        PipelineStateManager.reset_instance()
+        try:
+            _state_file(data_dir).write_text("{not json", encoding="utf-8")
+            with pytest.raises(PipelineStateCorruptError):
+                PipelineStateManager.get_instance(str(data_dir))
+            _state_file(data_dir).write_text('{"repo": {}}', encoding="utf-8")
+            assert "repo" in PipelineStateManager.get_instance(str(data_dir))
+        finally:
+            PipelineStateManager.reset_instance()
+
+    def test_failed_replace_keeps_previous_file_and_next_save_recovers(
+            self, mgr, data_dir, monkeypatch):
+        from backend import durable_json
+
+        mgr.set_transition_config("repo", "test_to_deploy", {"mode": "manual"})
+        before = _state_file(data_dir).read_bytes()
+
+        def _boom(*args, **kwargs):
+            raise OSError(5, "Input/output error")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(durable_json.os, "replace", _boom)
+            mgr.set_stage("repo", "build", "failed", "1.0.1")
+        assert _state_file(data_dir).read_bytes() == before
+        assert [p.name for p in data_dir.iterdir()] == ["pipeline_state.json"]
+
+        mgr.set_skip_build("repo", True)
+        assert _reload(data_dir).get("repo").to_dict() == mgr.get("repo").to_dict()
 
     def test_save_failure_is_logged_not_raised(self, mgr, data_dir, monkeypatch):
         """A full or read-only data volume must not break the pipeline itself."""
@@ -174,9 +231,9 @@ class TestPersistence:
     def test_interrupted_write_keeps_previous_state_loadable(self, mgr, data_dir, monkeypatch):
         """A crash or full disk mid-write must not wipe every pipeline.
 
-        A truncated file is unreadable, so the next start would begin from an
-        empty state and forget every transition config -- including manual
-        gates that hold production deploys back.
+        A truncated file is refused at the next start, and the transition
+        configs it held -- including manual gates that hold production deploys
+        back -- would be lost.
         """
         from backend import durable_json
 

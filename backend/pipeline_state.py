@@ -8,6 +8,11 @@ Pipeline runs themselves are asyncio tasks inside the backend process, so they
 do not survive a restart.  On load, any stage still marked ``running`` is
 therefore marked ``failed`` with a ``status_reason`` explaining that the run was
 interrupted, instead of showing a spinner forever.
+
+Only a missing file starts an empty state.  A corrupt or unreadable one raises
+a PipelineStateError, which stops the backend from starting: carrying on empty
+would drop the "manual" gates holding production deploys back, and the next
+save would overwrite the file.
 """
 
 import json
@@ -61,6 +66,18 @@ def normalize_converge_timeout(value: Any) -> Optional[int]:
 INTERRUPTED_REASON = (
     "Interrupted: the PulsarCD backend restarted while this stage was running"
 )
+
+
+class PipelineStateError(RuntimeError):
+    """The pipeline state file exists but could not be loaded."""
+
+
+class PipelineStateCorruptError(PipelineStateError):
+    """The file was read, but does not hold a valid pipeline state."""
+
+
+class PipelineStateReadError(PipelineStateError):
+    """The file could not be read (permissions, failing volume, ...)."""
 
 
 class StageState:
@@ -312,19 +329,41 @@ class PipelineStateManager:
     # ── Persistence ──
 
     def _load(self):
-        if not self._path.exists():
+        """Load the state file; only a missing file means an empty state.
+
+        Raises:
+            PipelineStateCorruptError: the content is not a valid state.
+            PipelineStateReadError: the file could not be read.
+        """
+        try:
+            # No exists() check first: it can hide an I/O error as "absent".
+            content = self._path.read_bytes()
+        except FileNotFoundError:
             logger.info("No pipeline state file, starting fresh", path=str(self._path))
             return
+        except OSError as e:
+            logger.error("Cannot read pipeline state", path=str(self._path), error=str(e))
+            raise PipelineStateReadError(
+                f"Cannot read pipeline state {self._path}: {e}. "
+                "Check the data volume and its permissions, then restart."
+            ) from e
+
         try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            for repo_name, entry_data in raw.items():
-                self._state[repo_name] = PipelineEntry.from_dict(entry_data)
-            logger.info("Pipeline state loaded", path=str(self._path), repos=len(self._state))
-        except Exception as e:
-            logger.error("Failed to load pipeline state, starting fresh",
-                         path=str(self._path), error=str(e))
-            self._state = {}
-            return
+            # UnicodeDecodeError and JSONDecodeError are both ValueErrors.
+            raw = json.loads(content.decode("utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError(f"expected a JSON object, got {type(raw).__name__}")
+            state = {repo: PipelineEntry.from_dict(data) for repo, data in raw.items()}
+        except (ValueError, TypeError, AttributeError, RecursionError) as e:
+            logger.error("Pipeline state file is corrupt", path=str(self._path), error=str(e))
+            raise PipelineStateCorruptError(
+                f"Pipeline state {self._path} is corrupt: {e}. The file was left "
+                "untouched: repair or restore it, or move it away to start from an "
+                "empty state (manual gates included), then restart."
+            ) from e
+
+        self._state = state
+        logger.info("Pipeline state loaded", path=str(self._path), repos=len(self._state))
         self._mark_interrupted_runs()
 
     def _mark_interrupted_runs(self):
@@ -341,9 +380,10 @@ class PipelineStateManager:
             self._save()
 
     def _save(self):
-        # Atomic replace: a crash or full disk mid-write would otherwise leave a truncated file, which
-        # _load discards -- forgetting every pipeline and transition config,
-        # manual gates included.
+        # Atomic replace: a crash or full disk mid-write would otherwise leave a
+        # truncated file, which _load refuses. A failed save is logged, not
+        # raised: the previous file stays intact and the state in memory is
+        # written again by the next save.
         try:
             payload = {repo: entry.to_dict() for repo, entry in self._state.items()}
             atomic_write_json(self._path, payload)

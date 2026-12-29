@@ -170,7 +170,10 @@ PulsarCD uses an **agent-based architecture** where lightweight agents run on ea
    Action results are never written to disk. Pipeline runs found `running` in
    `/data/pipeline_state.json` at startup are marked `failed` with a
    `status_reason` ("interrupted by a backend restart") instead of spinning
-   forever; start the pipeline again to resume. Both files are owned by a single
+   forever; start the pipeline again to resume. If `pipeline_state.json` exists but
+   is corrupt or unreadable, the backend logs the cause and refuses to start,
+   leaving the file untouched, rather than silently dropping the `manual` gates:
+   repair or restore it, or move it away to start empty. Both files are owned by a single
    backend process, so the backend must keep running with `replicas: 1`: several
    replicas would each hold their own queue and overwrite each other's files.
 
