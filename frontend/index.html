@@ -2136,23 +2136,11 @@
 
                                 <div class="settings-section-divider"></div>
                                 <h4 class="settings-section-title">Pipeline Gates</h4>
-                                <p class="settings-section-desc">The LLM agent reviews logs and code changes between stages to decide if the pipeline should proceed.</p>
+                                <p class="settings-section-desc">The LLM agent reviews logs and code changes between stages to decide if the pipeline should proceed. It is asked for each project transition set to “AI Agent gate”.</p>
 
-                                <div class="settings-field">
-                                    <label class="settings-toggle-label">
-                                        <input type="checkbox" id="settings-gate-build-test" />
-                                        Gate: Build → Test
-                                    </label>
-                                </div>
                                 <div class="settings-field">
                                     <label>Build → Test instructions</label>
                                     <textarea id="settings-gate-build-test-instructions" rows="4"></textarea>
-                                </div>
-                                <div class="settings-field">
-                                    <label class="settings-toggle-label">
-                                        <input type="checkbox" id="settings-gate-test-deploy" />
-                                        Gate: Test → Deploy
-                                    </label>
                                 </div>
                                 <div class="settings-field">
                                     <label>Test → Deploy instructions</label>

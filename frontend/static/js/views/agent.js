@@ -38,8 +38,6 @@ async function loadInstructionsTab() {
     document.getElementById('settings-error-recurring').value = eh.on_recurring_error || '';
 
     const gates = config.pipeline_gates || {};
-    document.getElementById('settings-gate-build-test').checked = !!gates.build_to_test;
-    document.getElementById('settings-gate-test-deploy').checked = !!gates.test_to_deploy;
     document.getElementById('settings-gate-build-test-instructions').value = gates.on_build_to_test || '';
     document.getElementById('settings-gate-test-deploy-instructions').value = gates.on_test_to_deploy || '';
     document.getElementById('settings-gate-instructions').value = gates.instructions || '';
@@ -59,8 +57,6 @@ async function saveSettingsFromAgent() {
     config.error_handling.on_recurring_error = document.getElementById('settings-error-recurring').value;
 
     config.pipeline_gates = config.pipeline_gates || {};
-    config.pipeline_gates.build_to_test = document.getElementById('settings-gate-build-test').checked;
-    config.pipeline_gates.test_to_deploy = document.getElementById('settings-gate-test-deploy').checked;
     config.pipeline_gates.on_build_to_test = document.getElementById('settings-gate-build-test-instructions').value;
     config.pipeline_gates.on_test_to_deploy = document.getElementById('settings-gate-test-deploy-instructions').value;
     config.pipeline_gates.instructions = document.getElementById('settings-gate-instructions').value;

@@ -1387,6 +1387,9 @@ class LLMAgent:
     ) -> Tuple[bool, str]:
         """Evaluate whether the pipeline should proceed to the next stage.
 
+        Called for transitions in "agent" mode only: that per-project mode is
+        the sole switch, no global setting may skip the evaluation.
+
         Args:
             transition: "version_to_build", "build_to_test", "test_to_deploy"
                 or "qa_to_deploy"
@@ -1401,12 +1404,6 @@ class LLMAgent:
             is a refusal: an outage must not open the gate.
         """
         gates = self._pipeline_gates
-
-        # Check if this gate is enabled
-        if transition == "build_to_test" and not gates.build_to_test:
-            return True, "Gate disabled, auto-approved"
-        if transition in ("test_to_deploy", "qa_to_deploy") and not gates.test_to_deploy:
-            return True, "Gate disabled, auto-approved"
 
         instruction_map = {
             "build_to_test": gates.on_build_to_test,

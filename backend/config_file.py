@@ -224,9 +224,12 @@ class ErrorHandlingConfig(BaseModel):
 
 
 class PipelineGatesConfig(BaseModel):
-    """LLM gate configuration between pipeline stages."""
-    build_to_test: bool = False
-    test_to_deploy: bool = False
+    """LLM instructions for the pipeline transitions in "agent" mode.
+
+    The mode of each project transition alone decides whether the LLM is asked.
+    The former ``build_to_test``/``test_to_deploy`` switches are ignored when
+    an older config.yml still holds them.
+    """
     instructions: str = (
         "You are a DevOps agent that validates CI/CD pipeline transitions. "
         "Analyze the logs from the previous stage and the version to determine "

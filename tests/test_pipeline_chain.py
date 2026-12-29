@@ -530,6 +530,43 @@ class TestQaStage:
         assert env.deployer.stages() == ["build", "test"]
 
 
+class TestAgentGateAlwaysAsksTheLlm:
+    """Runs the real evaluate_gate: only the model's answer is faked."""
+
+    @pytest.mark.parametrize("answer,passes", [
+        ({"side_effect": RuntimeError("LLM unavailable")}, False),
+        ({"return_value": ""}, False),
+        ({"return_value": '{"approve": false, "reason": "no"}'}, False),
+        ({"return_value": '{"approve": true, "reason": "ok"}'}, True),
+    ], ids=["exception", "empty", "refusal", "approval"])
+    @pytest.mark.parametrize("transition,stages_before", [
+        ("build_to_test", ["build"]),
+        ("test_to_deploy", ["build", "test"]),
+        ("qa_to_deploy", ["build", "test", "qa"]),
+    ])
+    # The second config is an older config.yml with the removed global switches.
+    @pytest.mark.parametrize("gates", [{}, {"build_to_test": False, "test_to_deploy": False}],
+                             ids=["default", "legacy-switches-off"])
+    async def test_agent_mode(self, env, monkeypatch, gates, transition, stages_before, answer, passes):
+        qa = transition == "qa_to_deploy"
+        if qa:
+            env.state.set_transition_config("app", "test_to_deploy", {"mode": "auto", "qa_enabled": True})
+        env.state.set_transition_config("app", transition, {"mode": "agent"})
+        agent = LLMAgent(PulsarConfig(pipeline_gates=gates))
+        run_agent = AsyncMock(**answer)
+        monkeypatch.setattr(agent, "_run_agent", run_agent)
+        monkeypatch.setattr(app_state, "llm_agent", agent)
+
+        await _run()
+
+        run_agent.assert_awaited_once()
+        complete = ["build", "test", "qa", "deploy"] if qa else ["build", "test", "deploy"]
+        assert env.deployer.stages() == (complete if passes else stages_before)
+        [gate] = _gate(env, transition)
+        assert gate.approved is passes
+        assert _legacy(env)["status"] == ("success" if passes else "gate_rejected")
+
+
 # ---------------------------------------------------------------------------
 # HTTP endpoints around the pipeline
 # ---------------------------------------------------------------------------
