@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from backend import app_state, background_actions, pipeline_runner
+from backend.config_file import PulsarConfig
+from backend.llm_agent import LLMAgent
 from backend.pipeline_state import PipelineStateManager
 
 SSH = "git@github.com:owner/app.git"
@@ -879,6 +881,24 @@ class TestAutoBuildPoller:
         await poller.run(polls=2, between=self._push(poller.world))
         poller.gh.create_tag.assert_not_awaited()
         poller.trigger.assert_not_awaited()
+
+    @pytest.mark.parametrize("answer,builds", [
+        ({"side_effect": RuntimeError("LLM unavailable")}, False),
+        ({"return_value": ""}, False),
+        ({"return_value": "Looks fine to me, go ahead."}, False),
+        ({"return_value": '{"approve": true, "reason": "ok"}'}, True),
+    ], ids=["exception", "empty", "unreadable", "approval"])
+    async def test_agent_version_to_build_needs_an_explicit_approval(
+            self, poller, monkeypatch, answer, builds):
+        """Runs the real evaluate_gate: only the model's answer is faked."""
+        poller.env.state.set_transition_config("app", "version_to_build", {"mode": "agent"})
+        agent = LLMAgent(PulsarConfig())
+        monkeypatch.setattr(agent, "_run_agent", AsyncMock(**answer))
+        monkeypatch.setattr(app_state, "llm_agent", agent)
+        await poller.run(polls=2, between=self._push(poller.world))
+        assert poller.gh.create_tag.await_count == int(builds)
+        assert poller.trigger.await_count == int(builds)
+        assert poller.env.state.get("app").gates[-1].approved is builds
 
     @pytest.mark.parametrize("config", [{"mode": "invalid"}, {"mode": None}, {"multi_arch": True}, [], None])
     async def test_invalid_version_to_build_policy_does_not_build(self, poller, config):

@@ -542,8 +542,8 @@ async def _auto_build_commit(owner: str, name: str, ssh_url: str, sha: str,
     The single auto-build path shared by the poller and the push webhook: it
     advances ``last_sha``, honours the version->build gate (every mode, through
     ``_passes_gate``), auto-tags untagged commits and hands over to
-    ``_trigger_pipeline``, whose build lock de-duplicates concurrent triggers.  Callers have checked that ``sha`` is
-    new and that no build is running.  Returns True if a pipeline started.
+    ``_trigger_pipeline``, whose build lock de-duplicates concurrent triggers.
+    Callers have checked that ``sha`` is new and that no build is running.  Returns True if a pipeline started.
     """
     state = app_state._auto_build_state.setdefault(name, {"building": False})
     untagged_count = len(untagged_data.get("untagged_commits", []))

@@ -401,6 +401,10 @@ def _build_error_output(output: str, max_bytes: int = _MAX_OUTPUT_BYTES) -> str:
     return result
 
 
+class LLMRunError(Exception):
+    """An agent run ended without a final answer from the model."""
+
+
 class LLMAgent:
     """Async LLM agent that uses MCP tools to investigate and handle errors."""
 
@@ -931,7 +935,8 @@ class LLMAgent:
         max_out = min(self._max_output_tokens, max(1024, safe_available))
         return max_out
 
-    async def _run_agent(self, system_prompt: str, user_message: str) -> str:
+    async def _run_agent(self, system_prompt: str, user_message: str,
+                         require_final: bool = False) -> str:
         """Run the agentic tool-calling loop with context compaction.
 
         Sends messages to the LLM with available MCP tools, processes tool calls,
@@ -941,6 +946,10 @@ class LLMAgent:
         - Before each LLM call, estimates total token usage
         - When approaching the context budget, compacts older messages
         - Preserves the system prompt, initial user message, and recent exchanges
+
+        With ``require_final``, a run without a final answer (LLM error, step
+        limit) raises LLMRunError instead of returning a text describing it,
+        which a caller parsing a decision could mistake for the model's answer.
         """
         tools = await self._discover_tools()
         system_prompt = self._harden_system_prompt(system_prompt)
@@ -1017,16 +1026,23 @@ class LLMAgent:
                                 status=resp.status)
                             tools_supported = False
                             continue
-                        return f"LLM API error (status {resp.status}): {body_short}"
+                        message = f"LLM API error (status {resp.status}): {body_short}"
+                        if require_final:
+                            raise LLMRunError(message)
+                        return message
 
                     data = await resp.json()
 
+            except LLMRunError:
+                raise  # already logged and reported above
             except Exception as e:
                 logger.error("LLM API request failed",
                              error_type=type(e).__name__, error=str(e))
                 self._report_system_error(
                     "llm", type(e).__name__, str(e),
                     model=self._llm_model, url=self._llm_chat_url)
+                if require_final:
+                    raise LLMRunError(f"LLM request failed: {type(e).__name__}: {e}") from e
                 return f"LLM request failed: {e}"
 
             choice = data.get("choices", [{}])[0]
@@ -1096,6 +1112,8 @@ class LLMAgent:
         # Exhausted iterations — try to extract something useful from the
         # conversation rather than returning a bare error message.
         logger.warning("LLM agent reached max iterations", max=_MAX_ITERATIONS)
+        if require_final:
+            raise LLMRunError("Agent reached maximum iterations without a final response")
         last_text = self._extract_last_text(messages)
         if last_text:
             return last_text
@@ -1378,7 +1396,9 @@ class LLMAgent:
                 build for "version_to_build")
 
         Returns:
-            (approved, reason) tuple. approved=True means proceed.
+            (approved, reason) tuple. approved=True means proceed. Anything
+            but an explicit approval (LLM error, empty or unreadable answer)
+            is a refusal: an outage must not open the gate.
         """
         gates = self._pipeline_gates
 
@@ -1424,9 +1444,7 @@ class LLMAgent:
                      transition=transition, repo=repo_name, version=version)
 
         try:
-            result = await self._run_agent(system_prompt, user_message)
-
-            # Parse JSON decision from response (last line or embedded)
+            result = await self._run_agent(system_prompt, user_message, require_final=True)
             approved, reason = self._parse_gate_decision(result)
             self._record("gate_decision", transition=transition, repo=repo_name,
                          version=version, approved=approved, reason=reason[:500])
@@ -1441,36 +1459,33 @@ class LLMAgent:
             self._report_system_error(
                 "agent", type(e).__name__, str(e),
                 action="evaluate_gate", transition=transition, repo=repo_name)
-            logger.error("LLM gate evaluation failed, auto-approving",
+            logger.error("LLM gate evaluation failed, transition blocked",
                          transition=transition, repo=repo_name,
                          error_type=type(e).__name__, error=str(e))
-            return True, f"Gate error (auto-approved): {e}"
+            return False, f"Gate error (blocked): {type(e).__name__}: {e}"
 
     @staticmethod
     def _parse_gate_decision(response: str) -> Tuple[bool, str]:
-        """Extract approve/reject decision from LLM response."""
-        if not response:
-            return True, "Empty response, auto-approved"
+        """Extract the decision that must end the LLM response.
 
-        # Try to find JSON in the response (last occurrence)
-        import re
-        json_pattern = re.compile(r'\{[^{}]*"approve"\s*:\s*(true|false)[^{}]*\}', re.IGNORECASE)
-        matches = list(json_pattern.finditer(response))
+        Only a JSON object starting on its own line, closing the response
+        (Markdown fence aside) and holding a boolean ``approve`` counts.
+        Everything else is a refusal.
+        """
+        text = re.sub(r"\s*```\s*$", "", (response or "").strip())
+        if not text:
+            return False, "Empty LLM response, transition blocked"
 
-        if matches:
+        for start in re.finditer(r"^\{", text, re.MULTILINE):
             try:
-                decision = json.loads(matches[-1].group())
-                approved = bool(decision.get("approve", True))
-                reason = decision.get("reason", "No reason provided")
-                return approved, reason
-            except (json.JSONDecodeError, KeyError):
-                pass
-
-        # Fallback: look for keywords
-        lower = response.lower()
-        if '"approve": false' in lower or '"approve":false' in lower:
-            return False, response[-500:]
-        return True, response[-500:] if response else "Could not parse, auto-approved"
+                decision = json.loads(text[start.start():])
+            except ValueError:
+                continue
+            approved = decision.get("approve")
+            if isinstance(approved, bool):
+                return approved, str(decision.get("reason") or "No reason provided")
+            break
+        return False, f"No readable decision in the LLM response, transition blocked: {text[-300:]}"
 
     def invalidate_tools_cache(self):
         """Force re-discovery of MCP tools (and re-application of the policy)."""
