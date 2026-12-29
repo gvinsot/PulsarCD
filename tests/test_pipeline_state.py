@@ -164,13 +164,67 @@ class TestPersistence:
         b'{"repo": null}',
         b'{"repo": {"stages": {"build": "success"}}}',
         b'{"repo": {"gates": 3}}',
+        b'{"repo": {"gates": {}}}',
+        b'{"repo": {"stages": []}}',
+        b'{"repo": {"stages": {"test": {"status": "running", "last_log": "oops"}}}}',
+        b'{"repo": {"skip_build": NaN}}',
     ], ids=["empty", "invalid", "truncated", "not-utf8", "null", "list",
-            "null-entry", "bad-stage", "bad-gates"])
+            "null-entry", "bad-stage", "bad-gates", "object-gates", "list-stages",
+            "bad-running-log", "invalid-number"])
     def test_corrupt_file_is_refused_and_left_untouched(self, data_dir, content):
         _state_file(data_dir).write_bytes(content)
         with pytest.raises(PipelineStateCorruptError, match="pipeline_state.json"):
             _reload(data_dir)
         assert _state_file(data_dir).read_bytes() == content
+
+    @pytest.mark.parametrize("configs", [
+        None, [], "manual",
+        {"test_to_deploy": None},
+        {"test_to_deploy": []},
+        {"test_to_deploy": {}},
+        {"test_to_deploy": {"mode": None}},
+        {"test_to_deploy": {"mode": "manul"}},
+        {"build_to_test": {"mode": ["manual"]}},
+        {"qa_to_deploy": {"mode": False}},
+        {"test_to_deply": {"mode": "manual"}},
+        {"test_to_deploy": {"mode": "auto", "qa_enabled": 0}},
+        {"test_to_deploy": {"mode": "auto", "qa_enabld": True}},
+        {"version_to_build": {"mode": "auto", "multi_arch": "false"}},
+        {"version_to_build": {"mode": "auto", "platforms": []}},
+        {"qa_to_deploy": {"mode": "manual", "converge_timeout": True}},
+        {"qa_to_deploy": {"mode": "manual", "converge_timeout": 86401}},
+    ])
+    def test_invalid_transition_configs_abort_before_restart_recovery(self, data_dir, configs):
+        # Even a different repo's interrupted run must not trigger a rewrite.
+        content = json.dumps({
+            "running": {"overall_status": "running"},
+            "repo": {"transition_configs": configs},
+        }).encode()
+        _state_file(data_dir).write_bytes(content)
+        with pytest.raises(PipelineStateCorruptError, match="transition_configs"):
+            _reload(data_dir)
+        assert _state_file(data_dir).read_bytes() == content
+
+    def test_duplicate_key_cannot_override_manual_gate(self, data_dir):
+        content = (b'{"repo":{"transition_configs":{"test_to_deploy":'
+                   b'{"mode":"manual","mode":"auto"}}}}')
+        _state_file(data_dir).write_bytes(content)
+        with pytest.raises(PipelineStateCorruptError):
+            _reload(data_dir)
+        assert _state_file(data_dir).read_bytes() == content
+
+    def test_load_current_and_legacy_transition_configs(self, data_dir):
+        configs = {
+            "version_to_build": {"mode": "auto", "multi_arch": True, "platforms": "linux/arm64"},
+            "build_to_test": {"mode": "agent", "swiftproof_enabled": False},
+            "test_to_deploy": {"mode": "auto_with_success", "qa_enabled": True},
+            "qa_to_deploy": {"mode": "manual", "converge_timeout": 86400},
+        }
+        content = {"legacy": {}, "repo": {"transition_configs": configs}}
+        _state_file(data_dir).write_text(json.dumps(content), encoding="utf-8")
+        state = _reload(data_dir)
+        assert state.get("legacy").transition_configs == {}
+        assert state.get("repo").transition_configs == configs
 
     def test_unreadable_file_is_an_io_error_not_an_absent_file(self, mgr, data_dir, monkeypatch):
         mgr.set_transition_config("repo", "test_to_deploy", {"mode": "manual"})
@@ -198,8 +252,9 @@ class TestPersistence:
         finally:
             PipelineStateManager.reset_instance()
 
-    def test_failed_replace_keeps_previous_file_and_next_save_recovers(
-            self, mgr, data_dir, monkeypatch):
+    @pytest.mark.parametrize("operation", ["fsync", "replace"])
+    def test_failed_save_keeps_previous_file_and_next_save_recovers(
+            self, mgr, data_dir, monkeypatch, operation):
         from backend import durable_json
 
         mgr.set_transition_config("repo", "test_to_deploy", {"mode": "manual"})
@@ -209,7 +264,7 @@ class TestPersistence:
             raise OSError(5, "Input/output error")
 
         with monkeypatch.context() as patch:
-            patch.setattr(durable_json.os, "replace", _boom)
+            patch.setattr(durable_json.os, operation, _boom)
             mgr.set_stage("repo", "build", "failed", "1.0.1")
         assert _state_file(data_dir).read_bytes() == before
         assert [p.name for p in data_dir.iterdir()] == ["pipeline_state.json"]

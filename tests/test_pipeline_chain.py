@@ -420,6 +420,15 @@ class TestTestToDeployGate:
         assert legacy["stages"]["test"]["current_version"] == "1.0.5"
         assert len(_gate(env, "test_to_deploy")) == 1
 
+    @pytest.mark.parametrize("config", [{"mode": None}, {"mode": "manul"}, {"qa_enabled": False}, []])
+    async def test_invalid_live_gate_cannot_authorize_deploy(self, env, config):
+        env.state.get_or_create("app").transition_configs["test_to_deploy"] = config
+        await _run()
+        assert env.deployer.stages() == ["build", "test"]
+        assert _legacy(env)["status"] == "gate_rejected"
+        [gate] = _gate(env, "test_to_deploy")
+        assert gate.approved is False
+
     async def test_agent_rejects_with_test_output(self, env):
         env.state.set_transition_config("app", "test_to_deploy", {"mode": "agent"})
         env.llm.evaluate_gate.return_value = (False, "coverage dropped")

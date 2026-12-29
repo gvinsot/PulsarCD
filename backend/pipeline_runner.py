@@ -247,7 +247,13 @@ async def _passes_gate(transition: str, repo_name: str, version: Optional[str], 
     modes ("manual", "agent") is recorded in the pipeline state.
     """
     config = api.pipeline_state.get_transition_config(repo_name, transition)
-    mode = config.get("mode", default_mode) if config else default_mode
+    # The state manager returns {} for an unconfigured transition. Never
+    # interpret a malformed policy as permission to deploy.
+    mode = config.get("mode") if isinstance(config, dict) else None
+    if config == {}:
+        mode = default_mode
+    if mode in ("auto", "auto_with_success"):
+        return True
     if mode == "manual":
         approved, reason = False, manual_reason
     elif mode == "agent":
@@ -257,7 +263,8 @@ async def _passes_gate(transition: str, repo_name: str, version: Optional[str], 
         else:
             approved, reason = False, "Agent gate unavailable: no LLM configured"
     else:
-        return True
+        mode = "invalid"
+        approved, reason = False, "Invalid transition mode"
     api.pipeline_state.record_gate(repo_name, transition, approved, reason, version=version)
     logger.info("Pipeline gate evaluated", repo=repo_name, transition=transition, mode=mode,
                 approved=approved, reason=(reason or "")[:200])

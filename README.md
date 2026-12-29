@@ -172,8 +172,11 @@ PulsarCD uses an **agent-based architecture** where lightweight agents run on ea
    `status_reason` ("interrupted by a backend restart") instead of spinning
    forever; start the pipeline again to resume. If `pipeline_state.json` exists but
    is corrupt or unreadable, the backend logs the cause and refuses to start,
-   leaving the file untouched, rather than silently dropping the `manual` gates:
-   repair or restore it, or move it away to start empty. Both files are owned by a single
+   leaving the file untouched. Duplicate keys and invalid transition settings
+   count as corruption. Each configured transition must specify `auto`,
+   `auto_with_success`, `agent` or `manual` as its mode. Repair or restore the
+   file before restarting. Moving it away starts an empty state and removes
+   all manual deployment gates. Both files are owned by a single
    backend process, so the backend must keep running with `replicas: 1`: several
    replicas would each hold their own queue and overwrite each other's files.
 

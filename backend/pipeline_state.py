@@ -38,6 +38,53 @@ CONVERGE_TIMEOUT_TRANSITIONS = frozenset({"test_to_deploy", "qa_to_deploy"})
 # Upper bound for a custom convergence timeout: one day.
 MAX_CONVERGE_TIMEOUT = 86400
 
+_TRANSITION_MODES = ("auto", "auto_with_success", "agent", "manual")
+_TRANSITION_OPTIONS: Dict[str, Dict[str, type]] = {
+    "version_to_build": {"multi_arch": bool, "platforms": str},
+    "build_to_test": {},
+    "test_to_deploy": {"qa_enabled": bool, "converge_timeout": int},
+    "qa_to_deploy": {"converge_timeout": int},
+}
+
+
+def _validate_transition_configs(configs: Any) -> None:
+    """Only unconfigured transitions may inherit the runner's default mode."""
+    if not isinstance(configs, dict):
+        raise ValueError("transition_configs must be an object")
+    for transition, config in configs.items():
+        if transition not in _TRANSITION_OPTIONS:
+            raise ValueError("unknown transition in transition_configs")
+        path = f"transition_configs.{transition}"
+        if not isinstance(config, dict) or config.get("mode") not in _TRANSITION_MODES:
+            raise ValueError(f"{path} requires a valid mode")
+        for key, value in config.items():
+            if key == "mode":
+                continue
+            # Older files retain unused review settings on these transitions.
+            if transition in ("build_to_test", "test_to_deploy") and key.startswith("swiftproof_"):
+                continue
+            expected = _TRANSITION_OPTIONS[transition].get(key)
+            if expected is None:
+                raise ValueError(f"unknown option in {path}")
+            # bool is an int subclass but is never a valid timeout.
+            if type(value) is not expected:
+                raise ValueError(f"{path}.{key} must be a {expected.__name__}")
+            if key == "converge_timeout" and not 1 <= value <= MAX_CONVERGE_TIMEOUT:
+                raise ValueError(f"{path}.{key} is out of range")
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
+    """Reject duplicate keys before a later value can shadow a manual gate."""
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key in pipeline state")
+    return obj
+
+
+def _reject_json_constant(value: str) -> None:
+    # Python's JSON decoder also accepts NaN and infinities by default.
+    raise ValueError(f"invalid JSON number: {value}")
+
 
 def normalize_converge_timeout(value: Any) -> Optional[int]:
     """Return a valid convergence timeout in seconds, or None for the default.
@@ -116,11 +163,14 @@ class StageState:
 
     @classmethod
     def from_dict(cls, data: dict) -> "StageState":
+        last_log = data.get("last_log", [])
+        if not isinstance(last_log, list) or not all(isinstance(line, str) for line in last_log):
+            raise ValueError("stage last_log must be a list of strings")
         return cls(
             status=data.get("status", "idle"),
             desired_version=data.get("desired_version"),
             current_version=data.get("current_version"),
-            last_log=data.get("last_log", []),
+            last_log=last_log,
             action_id=data.get("action_id"),
             updated_at=data.get("updated_at"),
         )
@@ -220,6 +270,8 @@ class PipelineEntry:
     def from_dict(cls, data: dict) -> "PipelineEntry":
         entry = cls()
         stages_data = data.get("stages", {})
+        if not isinstance(stages_data, dict):
+            raise ValueError("stages must be an object")
         for stage_name in cls.STAGES:
             if stage_name in stages_data:
                 entry.stages[stage_name] = StageState.from_dict(stages_data[stage_name])
@@ -228,11 +280,14 @@ class PipelineEntry:
         entry.skip_build = data.get("skip_build", False)
         entry.project_name = data.get("project_name")
         entry.stack_name = data.get("stack_name")
-        entry.gates = [
-            GateDecision.from_dict(g) for g in data.get("gates", [])
-        ]
+        gates = data.get("gates", [])
+        if not isinstance(gates, list):
+            raise ValueError("gates must be a list")
+        entry.gates = [GateDecision.from_dict(g) for g in gates]
         entry.last_deployed_at = data.get("last_deployed_at")
-        entry.transition_configs = data.get("transition_configs", {})
+        configs = data.get("transition_configs", {})
+        _validate_transition_configs(configs)
+        entry.transition_configs = configs
         entry.status_reason = data.get("status_reason")
         entry.last_rollback = data.get("last_rollback")
         return entry
@@ -350,7 +405,11 @@ class PipelineStateManager:
 
         try:
             # UnicodeDecodeError and JSONDecodeError are both ValueErrors.
-            raw = json.loads(content.decode("utf-8"))
+            raw = json.loads(
+                content.decode("utf-8"),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_json_constant,
+            )
             if not isinstance(raw, dict):
                 raise ValueError(f"expected a JSON object, got {type(raw).__name__}")
             state = {repo: PipelineEntry.from_dict(data) for repo, data in raw.items()}
@@ -583,12 +642,10 @@ class PipelineStateManager:
                      "converge_timeout": int seconds (test_to_deploy / qa_to_deploy
                                          only, see resolve_converge_timeout)}
         """
-        valid_transitions = {"version_to_build", "build_to_test", "test_to_deploy", "qa_to_deploy"}
-        valid_modes = {"auto", "auto_with_success", "agent", "manual"}
-        if transition not in valid_transitions:
+        if transition not in _TRANSITION_OPTIONS:
             return
         mode = config.get("mode", "auto_with_success")
-        if mode not in valid_modes:
+        if mode not in _TRANSITION_MODES:
             return
         entry = self.get_or_create(repo_name)
         new_config: Dict[str, Any] = {"mode": mode}
