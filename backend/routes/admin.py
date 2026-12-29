@@ -16,6 +16,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request
 
 from .. import app_state
+from ..chat_commands import ChatRun, ssh_targets
 
 logger = structlog.get_logger()
 
@@ -248,6 +249,15 @@ async def admin_llm_test(request: Request):
         f"Respond concisely."
     )
 
+    # Older clients expect a synchronous response and cannot approve commands.
+    if body.get("background") is True:
+        agent = app_state.llm_agent
+        if len(agent.chats.tasks) >= 8 or len(agent.chats.runs) >= 128:
+            raise HTTPException(status_code=429, detail="Too many active or recent chats")
+        chat = ChatRun(_chat_owner(request), ssh_targets(app_state.settings))
+        agent.chats.start(agent, chat, system_prompt, user_message)
+        return chat.snapshot()
+
     try:
         result = await app_state.llm_agent._run_agent(system_prompt, user_message)
         tools_called = list(app_state.llm_agent._last_tools_called) if hasattr(app_state.llm_agent, '_last_tools_called') else []
@@ -257,6 +267,34 @@ async def admin_llm_test(request: Request):
     except Exception as e:
         logger.error("LLM test error", error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _chat_owner(request: Request) -> str:
+    return f"{request.state.auth_source}:{request.state.user}"
+
+
+def _owned_chat(chat_id: str, request: Request) -> ChatRun:
+    agent = app_state.llm_agent
+    chat = agent.chats.runs.get(chat_id) if agent else None
+    if chat is None or chat.owner != _chat_owner(request):
+        raise HTTPException(status_code=404, detail="Chat not found or expired")
+    return chat
+
+
+@router.get("/api/admin/llm-test/{chat_id}")
+async def admin_chat_status(chat_id: str, request: Request):
+    return _owned_chat(chat_id, request).snapshot()
+
+
+@router.post("/api/admin/llm-test/{chat_id}/decision")
+async def admin_chat_decision(chat_id: str, request: Request):
+    chat = _owned_chat(chat_id, request)
+    body = await request.json()
+    if not isinstance(body, dict) or set(body) != {"approved"} or not isinstance(body["approved"], bool):
+        raise HTTPException(status_code=400, detail="Expected a boolean approval")
+    if not chat.decide(body["approved"]):
+        raise HTTPException(status_code=409, detail="No pending command")
+    return chat.snapshot()
 
 
 @router.get("/api/admin/agent-history")

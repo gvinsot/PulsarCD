@@ -102,9 +102,87 @@ async function testLLMConnection() {
 // ============== LLM Test Chat ==============
 
 let _llmTestBusy = false;
+let _chatDecision = null;
 
 function clearLLMChat() {
-    document.getElementById('llm-test-messages').innerHTML = '';
+    if (!_llmTestBusy) document.getElementById('llm-test-messages').innerHTML = '';
+}
+
+function decideNodeCommand(id, approved) {
+    if (_chatDecision && _chatDecision.id === id && _chatDecision.approved === null) {
+        _chatDecision.approved = approved;
+        _chatDecision.card.querySelectorAll('button').forEach(button => button.disabled = true);
+    }
+}
+
+async function chatRequest(path, body) {
+    const response = await fetch(`${API_BASE}/admin/llm-test${path}`, {
+        method: body ? 'POST' : 'GET',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined,
+        cache: 'no-store'
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+    return data;
+}
+
+async function followChat(data, messages, thinking) {
+    const path = '/' + encodeURIComponent(data.id);
+    let shownResult = false;
+    let failures = 0;
+    while (true) {
+        if (data.status === 'approval' && !_chatDecision) {
+            const { node, destination, command } = data.proposal;
+            const card = document.createElement('div');
+            card.className = 'llm-test-msg tool-call';
+            card.textContent = `Run on ${node} (${destination})?\n${command}\nOutput will be sent to the configured AI model.\n`;
+            for (const [label, approved] of [['Run command', true], ['Decline', false]]) {
+                const button = document.createElement('button');
+                button.className = 'btn btn-sm ' + (approved ? 'btn-primary' : 'btn-secondary');
+                button.textContent = label;
+                button.dataset.click = 'decideNodeCommand';
+                button.dataset.args = JSON.stringify([data.id, approved]);
+                card.appendChild(button);
+            }
+            messages.insertBefore(card, thinking);
+            _chatDecision = { id: data.id, card, approved: null };
+            messages.scrollTop = messages.scrollHeight;
+        }
+        if (data.status !== 'approval' && _chatDecision) {
+            _chatDecision.card.remove();
+            _chatDecision = null;
+        }
+        if (data.command_result && !shownResult) {
+            const { node, error, exit_code, output, truncated } = data.command_result;
+            const result = document.createElement('div');
+            result.className = 'llm-test-msg tool-call';
+            result.textContent = `${node} · ` + (error ||
+                `exit ${exit_code ?? 'unknown'}\n${output}${truncated ? '\n[output truncated]' : ''}`);
+            messages.insertBefore(result, thinking);
+            messages.scrollTop = messages.scrollHeight;
+            shownResult = true;
+        }
+        if (data.status === 'failed') throw new Error('Chat failed or timed out.');
+        if (!data.status || data.status === 'completed') return data.response;
+        thinking.textContent = data.status === 'approval' ? 'Waiting for your approval'
+            : data.status === 'running' ? 'Running command' : 'Thinking';
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        if (_chatDecision && _chatDecision.approved !== null) {
+            const approved = _chatDecision.approved;
+            _chatDecision.card.remove();
+            _chatDecision = null;
+            // Do not automatically replay a decision if the response was lost.
+            data = await chatRequest(path + '/decision', { approved });
+        } else {
+            try {
+                data = await chatRequest(path);
+                failures = 0;
+            } catch (error) {
+                if (++failures >= 3) throw error;
+            }
+        }
+    }
 }
 
 async function sendLLMTest() {
@@ -134,34 +212,22 @@ async function sendLLMTest() {
     input.disabled = true;
 
     try {
-        const response = await fetch(`${API_BASE}/admin/llm-test`, {
-            method: 'POST',
-            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message: text })
-        });
-        thinking.remove();
-
-        if (!response.ok) {
-            const err = await response.json().catch(() => ({ detail: `HTTP ${response.status}` }));
-            const errMsg = document.createElement('div');
-            errMsg.className = 'llm-test-msg error';
-            errMsg.textContent = err.detail || `Error ${response.status}`;
-            messages.appendChild(errMsg);
-        } else {
-            const data = await response.json();
-            const reply = document.createElement('div');
-            reply.className = 'llm-test-msg assistant';
-            reply.innerHTML = simpleMarkdown(data.response || '(empty response)');
-            messages.appendChild(reply);
-        }
+        const data = await chatRequest('', { message: text, background: true });
+        const response = await followChat(data, messages, thinking);
+        const reply = document.createElement('div');
+        reply.className = 'llm-test-msg assistant';
+        reply.innerHTML = simpleMarkdown(response || '(empty response)');
+        messages.appendChild(reply);
     } catch (e) {
-        thinking.remove();
         const errMsg = document.createElement('div');
         errMsg.className = 'llm-test-msg error';
-        errMsg.textContent = `Connection error: ${e.message}`;
+        errMsg.textContent = e.message;
         messages.appendChild(errMsg);
     }
 
+    _chatDecision?.card.remove();
+    _chatDecision = null;
+    thinking.remove();
     _llmTestBusy = false;
     sendBtn.disabled = false;
     input.disabled = false;

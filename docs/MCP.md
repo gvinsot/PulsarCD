@@ -109,7 +109,7 @@ Both servers accept two token types:
 
 ### Two deliberate absences
 
-**There is no shell tool.** `run_command` used to execute arbitrary commands on
+**There is no MCP shell tool.** `run_command` used to execute arbitrary commands on
 the Swarm manager. Holding the MCP API key — a machine credential exempt from
 the role check — therefore meant a shell on the node that owns every SSH key and
 the Docker socket, and every other control on this server (the gates, the
@@ -134,6 +134,39 @@ lists together.
 `build_stack`, `test_stack`, `deploy_stack` and the pipeline run in the
 background and return an `action_id`. Use `get_action_status` / `get_action_logs`
 to track progress.
+
+### SSH commands in the admin chat
+
+The **AI Agent → Chat** tab has a built-in `run_node_command` tool. Neither MCP
+endpoint, automated error handling nor pipeline gates can call it. It is off
+by default. To enable it, edit the existing `error_handling` section in
+`/data/config.yml` and restart the backend. For example, a restricted list
+for diagnostics could be
+
+```yaml
+error_handling:
+  allow_dangerous_tools: true
+  allowed_tools: [run_node_command, list_computers, list_containers, search_logs]
+```
+
+The switch **also affects automated MCP calls**. Keep an explicit list of the
+tools you intend to allow, including any existing tools you need. Leaving the
+list empty with the switch on allows all discovered MCP tools.
+
+Ask e.g. “Run `uptime` on worker-2”. Targets are the names of SSH entries in
+`PULSARCD_HOSTS`, the primary `PULSARCD_GITHUB__SSH_HOST` address, and labels
+in `PULSARCD_GITHUB__BUILD_HOSTS`. Explicit SSH entries take precedence. A
+Swarm node discovered only via Docker needs its own SSH entry. There is no
+fallback to the manager or the backend container.
+
+Check the destination, SSH account and exact command before approving. The
+command has that account's privileges. Do not request secrets. The model
+receives up to 32 KiB of combined output after best-effort credential masking.
+Each turn allows one non-interactive command. Approval expires after two
+minutes. The chat polls for the result for slow commands, with a ten-minute
+SSH timeout. A timeout or disconnect does not prove the remote process stopped.
+Closing the page does not cancel an approved command. Results are held in the
+backend process for five minutes after the chat finishes and disappear on restart.
 
 ## Client Configuration Examples
 

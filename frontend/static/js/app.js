@@ -85,7 +85,7 @@ const UI_HANDLERS = Object.freeze({
     resetSecurityRequestFilters, resetStackPipeline, changeStacksSort, saveSettings, saveSettingsFromAgent,
     saveStackEnv, saveTransitionConfig, searchHttpErrors, selectBuildTag, selectDeployTag,
     selectPipelineCommit, selectPipelineTag, selectServiceDeployTag, selectTestTag, selectUsageStack,
-    sendLLMTest,
+    decideNodeCommand, sendLLMTest,
     setUserRole, showCommitDiff, showRecentQueries, showRecurringErrorDetail, showSecurityIpRequests,
     showSecurityRequests, showStackActivity,
     submitBuild, submitCreateTask, submitDeploy, submitPipeline, submitServiceDeploy,
