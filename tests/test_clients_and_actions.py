@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from backend import api, docker_client, local_shell
+from backend import app_state, docker_client, local_shell, pipeline_runner
 from backend.background_actions import (
     MAX_FINISHED_ACTIONS, BackgroundAction, register_action,
 )
@@ -237,11 +237,11 @@ def test_utcnow_is_naive_utc():
 def stages(monkeypatch, tmp_path):
     state = PipelineStateManager(data_dir=str(tmp_path))
     llm = MagicMock(handle_failure=AsyncMock())
-    monkeypatch.setattr(api, "pipeline_state", state)
-    monkeypatch.setattr(api, "_background_actions", {})
-    monkeypatch.setattr(api, "_auto_build_state", {})
-    monkeypatch.setattr(api, "_buildable_cache", {})
-    monkeypatch.setattr(api, "llm_agent", llm)
+    monkeypatch.setattr(app_state, "pipeline_state", state)
+    monkeypatch.setattr(app_state, "_background_actions", {})
+    monkeypatch.setattr(app_state, "_auto_build_state", {})
+    monkeypatch.setattr(app_state, "_buildable_cache", {})
+    monkeypatch.setattr(app_state, "llm_agent", llm)
     return state, llm
 
 
@@ -278,11 +278,11 @@ async def _run_pipeline(monkeypatch, **stages):
 
     deployer = MagicMock(**{"build": ok, "test": ok, "deploy": ok, **stages},
                          _ensure_repo_cloned=AsyncMock(), has_build_config=AsyncMock(return_value=True))
-    monkeypatch.setattr(api, "_get_deployer_and_host", lambda: (deployer, "h"))
+    monkeypatch.setattr(pipeline_runner, "_get_deployer_and_host", lambda: (deployer, "h"))
     before = asyncio.all_tasks()
-    assert await api._trigger_pipeline("app", "git@x:o/app.git", version="1.0.0")
+    assert await pipeline_runner._trigger_pipeline("app", "git@x:o/app.git", version="1.0.0")
     await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - before)), timeout=30)
-    return {action.action_type: action for action in api._background_actions.values()}
+    return {action.action_type: action for action in app_state._background_actions.values()}
 
 
 async def test_cancelled_pipeline_build_stops_the_chain_without_an_incident(stages, monkeypatch):
@@ -313,7 +313,9 @@ async def test_crashed_pipeline_stage_does_not_stay_running(stages, monkeypatch)
     assert actions["test"].output_lines == ["RuntimeError: boom"]
 
 
-@pytest.mark.parametrize("module", ["backend.stack_actions", "backend.pipeline_runner", "backend.main"])
+@pytest.mark.parametrize("module", [
+    "backend.stack_actions", "backend.pipeline_runner", "backend.main", "backend.app_state",
+    "backend.lifespan", "backend.mcp_server", "backend.routes.stacks"])
 def test_modules_around_the_api_can_be_imported_first(module):
     done = subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr

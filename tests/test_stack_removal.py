@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from backend import api
+from backend import app_state
 from backend.pipeline_state import PipelineStateManager
 from backend.routes import containers, stacks
 
@@ -23,10 +23,10 @@ def removal(client, monkeypatch, tmp_path):
         manager.record_gate(repo, "test_to_deploy", True, "approved")
     manager.get("My_App").last_rollback = {"status": "success"}
     manager.get("My_App").status_reason = "old reason"
-    monkeypatch.setattr(api, "pipeline_state", manager)
+    monkeypatch.setattr(app_state, "pipeline_state", manager)
     host = AsyncMock()
     host.remove_stack.return_value = (True, "Removed")
-    monkeypatch.setattr(api.collector, "clients", {"manager": host})
+    monkeypatch.setattr(app_state.collector, "clients", {"manager": host})
     monkeypatch.setattr(containers, "_get_swarm_manager_host", lambda: "manager")
     monkeypatch.setattr(stacks, "_deployed_tags_cache", {
         "tags": {"My_App": "1.2.3"}, "qa_tags": {}, "latest_built": {"My_App": "1.2.3"},

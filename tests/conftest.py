@@ -180,6 +180,7 @@ def _mock_google_verifier(enabled=True):
 def client(tmp_path_factory):
     """TestClient with all infrastructure mocked via a patched lifespan."""
     import backend.api as api_module
+    from backend import app_state
     from backend.ip_blocklist import IpBlocklist
 
     mock_settings = _mock_settings()
@@ -196,15 +197,15 @@ def client(tmp_path_factory):
     @asynccontextmanager
     async def _test_lifespan(app):
         # Inject mocks directly into the module's globals
-        api_module.settings = mock_settings
-        api_module.logstore = mock_store
-        api_module.collector = mock_col
-        api_module.github_service = mock_gh
-        api_module.error_detector = None
-        api_module.user_manager = mock_um
-        api_module.email_allowlist = mock_allowlist
-        api_module.google_verifier = mock_google
-        api_module.ip_blocklist = blocklist
+        app_state.settings = mock_settings
+        app_state.logstore = mock_store
+        app_state.collector = mock_col
+        app_state.github_service = mock_gh
+        app_state.error_detector = None
+        app_state.user_manager = mock_um
+        app_state.email_allowlist = mock_allowlist
+        app_state.google_verifier = mock_google
+        app_state.ip_blocklist = blocklist
         yield
         # No teardown needed for mocks
 

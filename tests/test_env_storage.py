@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from backend import api, recovery, recovery_files
+from backend import app_state, recovery, recovery_files
 from backend.backup_vault import BackupError
 from backend.config import GitHubConfig
 from backend.github_service import StackDeployer
@@ -14,8 +14,8 @@ from backend.github_service import StackDeployer
 @pytest.mark.parametrize("exists", [True, False])
 def test_editor_reports_selected_file_storage(client, auth_headers, monkeypatch, tmp_path,
                                               env, filename, exists):
-    monkeypatch.setattr(api.github_service, "is_configured", lambda: True)
-    monkeypatch.setattr(api.settings.github, "repos_path", str(tmp_path))
+    monkeypatch.setattr(app_state.github_service, "is_configured", lambda: True)
+    monkeypatch.setattr(app_state.settings.github, "repos_path", str(tmp_path))
     monkeypatch.setattr(recovery_files.socket, "gethostname", lambda: "build-node-2")
     if exists:
         path = tmp_path / "repo" / "devops" / filename
@@ -61,7 +61,7 @@ async def test_ssh_alias_is_not_reported_as_actual_node(monkeypatch):
 
 
 def test_unreachable_host_does_not_report_storage(client, auth_headers, monkeypatch):
-    monkeypatch.setattr(api.github_service, "is_configured", lambda: True)
+    monkeypatch.setattr(app_state.github_service, "is_configured", lambda: True)
     monkeypatch.setattr(recovery, "file_operation", AsyncMock(side_effect=BackupError("unreachable")))
     response = client.get("/api/stacks/repo/env", headers=auth_headers)
     assert response.status_code == 500

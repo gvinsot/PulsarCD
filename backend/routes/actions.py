@@ -3,8 +3,8 @@
 /api/stacks/build|deploy|test and /api/stacks/actions/*.  The status, log and
 cancel routes serve every BackgroundAction, pipeline and preview ones too.
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 import asyncio
@@ -22,7 +22,7 @@ from .. import run_history
 from ..background_actions import BackgroundAction
 from ..pipeline_runner import _get_build_deployer, _set_pipeline
 from .. import stack_actions
-from .. import api
+from .. import app_state, pipeline_runner
 
 logger = structlog.get_logger()
 
@@ -40,13 +40,13 @@ async def _validate_refs(repo_name: str, ssh_url: str, branch: Optional[str], co
         return
     owner = match.group(1)
     if branch:
-        is_valid, error_msg = await api.github_service.validate_branch(owner, repo_name, branch)
+        is_valid, error_msg = await app_state.github_service.validate_branch(owner, repo_name, branch)
         if not is_valid:
             raise HTTPException(status_code=400, detail=error_msg)
     if commit:
         if not re.match(r'^[a-fA-F0-9]{7,40}$', commit):
             raise HTTPException(status_code=400, detail=f"Invalid commit hash format: '{commit}'. Expected 7-40 hexadecimal characters.")
-        is_valid, error_msg = await api.github_service.validate_commit(owner, repo_name, commit)
+        is_valid, error_msg = await app_state.github_service.validate_commit(owner, repo_name, commit)
         if not is_valid:
             raise HTTPException(status_code=400, detail=error_msg)
 
@@ -62,7 +62,7 @@ async def build_stack(
     no_cache: bool = Query(default=False, description="Force fresh build without Docker cache"),
 ):
     """Build a stack from a GitHub repository. Runs in background, returns action ID."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
     # If tag is provided, derive version from it
@@ -90,7 +90,7 @@ async def deploy_stack(
     qa: bool = Query(default=False, description="Deploy to the isolated QA environment (stack prefixed 'qa-')"),
 ):
     """Deploy a stack from a GitHub repository. Runs in background, returns action ID."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
     if tag:
@@ -100,7 +100,7 @@ async def deploy_stack(
                 detail=f"Invalid tag format: '{tag}'. Expected format: vX.X.X (e.g., v1.0.5) or X.X.X"
             )
 
-    deployer, host_name = api._get_deployer_and_host()
+    deployer, host_name = pipeline_runner._get_deployer_and_host()
 
     action = stack_actions.start_deploy(deployer, host_name, repo_name, ssh_url, version, tag=tag, qa=qa)
     return _started(action)
@@ -115,7 +115,7 @@ async def test_stack(
     commit: str = Query(default=None, description="Specific commit hash to test from"),
 ):
     """Run tests for a stack. Runs in background, returns action ID."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
     if tag:
@@ -127,7 +127,7 @@ async def test_stack(
     deployer, host_name = await _get_build_deployer(repo_name)
 
     # Use tag version if provided, otherwise keep previous version
-    version = tag.lstrip('v') if tag else api.pipeline_state.get_legacy(repo_name).get("version", "")
+    version = tag.lstrip('v') if tag else app_state.pipeline_state.get_legacy(repo_name).get("version", "")
     action = stack_actions.start_test(deployer, host_name, repo_name, ssh_url, version,
                                       branch=branch, tag=tag, commit=commit)
     return _started(action)
@@ -136,7 +136,7 @@ async def test_stack(
 @router.get("/api/stacks/actions/{action_id}/status")
 async def get_action_status(action_id: str) -> Dict[str, Any]:
     """Get the status of a background build/deploy/test action."""
-    action = api._background_actions.get(action_id)
+    action = app_state._background_actions.get(action_id)
     if action:
         response = {
             "action_id": action.id,
@@ -151,8 +151,8 @@ async def get_action_status(action_id: str) -> Dict[str, Any]:
         return response
 
     # Fallback: reconstruct minimal status from persisted pipeline state
-    if api.pipeline_state:
-        for repo_name, entry in api.pipeline_state.items():
+    if app_state.pipeline_state:
+        for repo_name, entry in app_state.pipeline_state.items():
             for stage_name, stage in entry.stages.items():
                 if stage.action_id == action_id:
                     return {
@@ -176,7 +176,7 @@ async def get_action_logs(
     Falls back to persisted pipeline state logs when the action is no
     longer in memory (e.g. after a server restart).
     """
-    action = api._background_actions.get(action_id)
+    action = app_state._background_actions.get(action_id)
     if action:
         lines = action.output_lines[offset:]
         return {
@@ -188,8 +188,8 @@ async def get_action_logs(
         }
 
     # Fallback: look up the action_id in persisted pipeline state
-    if api.pipeline_state:
-        for repo_name, entry in api.pipeline_state.items():
+    if app_state.pipeline_state:
+        for repo_name, entry in app_state.pipeline_state.items():
             for stage_name, stage in entry.stages.items():
                 if stage.action_id == action_id and stage.last_log:
                     lines = stage.last_log[offset:]
@@ -241,7 +241,7 @@ async def stream_action_logs(
     offset: int = Query(default=0, ge=0, description="Line offset to start from"),
 ):
     """Stream logs of a background action via Server-Sent Events."""
-    action = api._background_actions.get(action_id)
+    action = app_state._background_actions.get(action_id)
     if not action:
         raise HTTPException(status_code=404, detail="Action not found")
 
@@ -289,7 +289,7 @@ async def stream_action_logs(
 @router.post("/api/stacks/actions/{action_id}/cancel")
 async def cancel_action(action_id: str) -> Dict[str, Any]:
     """Cancel a running background build/deploy action."""
-    action = api._background_actions.get(action_id)
+    action = app_state._background_actions.get(action_id)
     if not action:
         raise HTTPException(status_code=404, detail="Action not found")
     
@@ -320,7 +320,7 @@ async def cancel_action(action_id: str) -> Dict[str, Any]:
         action.repo_name,
         stage,
         "failed",
-        api.pipeline_state.get_legacy(action.repo_name).get("version", ""),
+        app_state.pipeline_state.get_legacy(action.repo_name).get("version", ""),
         log_lines=action.output_lines,
         **kwargs,
     )

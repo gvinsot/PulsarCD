@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-import backend.api as api
+from backend import app_state, pipeline_runner
 from backend import build_hosts, recovery
 from backend.background_actions import BackgroundAction
 from backend.pipeline_state import PipelineStateManager
@@ -68,10 +68,10 @@ class TestPick:
         assert await build_hosts.pick_build_deployer("app", primary, "manager", None) == (primary, "manager")
 
     async def test_unreachable_secondary_is_skipped(self, monkeypatch):
-        monkeypatch.setattr(api, "_background_actions", {})
+        monkeypatch.setattr(app_state, "_background_actions", {})
         busy = BackgroundAction("a1", "build", "other")
         busy.host = "manager"
-        api._background_actions["a1"] = busy
+        app_state._background_actions["a1"] = busy
 
         async def probe(deployer, address):
             return address == "dockerhost"
@@ -81,11 +81,11 @@ class TestPick:
             "app", primary, "manager", _config("server-c=192.168.1.34")) == (primary, "manager")
 
     async def test_least_loaded_secondary_gets_the_job_and_env_source(self, monkeypatch):
-        monkeypatch.setattr(api, "_background_actions", {})
+        monkeypatch.setattr(app_state, "_background_actions", {})
         for i in range(2):
             a = BackgroundAction(f"a{i}", "build", "other")
             a.host = "manager"
-            api._background_actions[a.id] = a
+            app_state._background_actions[a.id] = a
 
         async def probe(deployer, address):
             return True
@@ -137,16 +137,16 @@ class TestSyncEnvs:
 def pipeline_env(monkeypatch, tmp_path):
     """Isolated pipeline state with a FakeDeployer as the primary (manager-1)."""
     mgr = PipelineStateManager(data_dir=str(tmp_path))
-    monkeypatch.setattr(api, "pipeline_state", mgr)
-    monkeypatch.setattr(api, "_auto_build_state", {})
-    monkeypatch.setattr(api, "_background_actions", {})
-    monkeypatch.setattr(api, "_buildable_cache", {})
+    monkeypatch.setattr(app_state, "pipeline_state", mgr)
+    monkeypatch.setattr(app_state, "_auto_build_state", {})
+    monkeypatch.setattr(app_state, "_background_actions", {})
+    monkeypatch.setattr(app_state, "_buildable_cache", {})
     llm = MagicMock()
     llm.evaluate_gate = AsyncMock(return_value=(True, "looks good"))
     llm.handle_failure = AsyncMock()
-    monkeypatch.setattr(api, "llm_agent", llm)
+    monkeypatch.setattr(app_state, "llm_agent", llm)
     ns = types.SimpleNamespace(state=mgr, deployer=FakeDeployer())
-    monkeypatch.setattr(api, "_get_deployer_and_host", lambda: (ns.deployer, "manager-1"))
+    monkeypatch.setattr(pipeline_runner, "_get_deployer_and_host", lambda: (ns.deployer, "manager-1"))
     return ns
 
 
@@ -162,7 +162,7 @@ class TestPipelineRouting:
         assert await _run() is True
         assert builder.stages() == ["build", "test"]
         assert env.deployer.stages() == ["deploy"]
-        actions = {a.action_type: a for a in api._background_actions.values()}
+        actions = {a.action_type: a for a in app_state._background_actions.values()}
         assert actions["build"].host == "server-c"
         assert actions["test"].host == "server-c"
         assert actions["build"].result["host"] == "server-c"

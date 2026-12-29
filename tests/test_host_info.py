@@ -133,14 +133,14 @@ async def test_swarm_proxy_reads_worker_inventory_not_manager(monkeypatch):
 
 
 def test_inventory_api_authorization_and_failures(client, auth_headers, monkeypatch):
-    import backend.api as api
+    from backend import app_state
     from backend.auth import create_token
 
     host = AsyncMock()
     host.get_host_info.return_value = HostInfo(hostname='target', cpu_threads=8)
-    monkeypatch.setitem(api.collector.clients, 'target', host)
+    monkeypatch.setitem(app_state.collector.clients, 'target', host)
     assert client.get('/api/hosts/target/info').status_code == 401
-    viewer = {'Authorization': 'Bearer ' + create_token('sec-tester', api.settings.auth.jwt_secret, 1, role='viewer')}
+    viewer = {'Authorization': 'Bearer ' + create_token('sec-tester', app_state.settings.auth.jwt_secret, 1, role='viewer')}
     assert client.get('/api/hosts/target/info', headers=viewer).status_code == 403
     host.get_host_info.assert_not_called()
     response = client.get('/api/hosts/target/info', headers=auth_headers)

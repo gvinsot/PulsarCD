@@ -2,8 +2,8 @@
 
 /api/containers/*, /api/services/* and POST /api/stacks/{stack_name}/remove.
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 import traceback
@@ -18,7 +18,7 @@ from ..models import (
 from ..github_service import StackDeployer
 from ..actions_queue import ActionType
 from ..pipeline_runner import _get_swarm_manager_host
-from .. import api
+from .. import app_state
 
 logger = structlog.get_logger()
 
@@ -35,7 +35,7 @@ async def list_containers(
     compose_project: Optional[str] = Query(default=None),
 ):
     """List all containers with optional filters."""
-    containers = await api.collector.get_all_containers(refresh=refresh)
+    containers = await app_state.collector.get_all_containers(refresh=refresh)
     
     # Apply filters
     if status:
@@ -57,10 +57,10 @@ async def get_containers_states(
     This endpoint is designed for frequent polling to update UI without
     fetching the full container info and re-rendering everything.
     """
-    containers = await api.collector.get_all_containers(refresh=refresh)
+    containers = await app_state.collector.get_all_containers(refresh=refresh)
 
     # Fetch latest stats
-    latest_stats = await api.logstore.get_latest_container_stats()
+    latest_stats = await app_state.logstore.get_latest_container_stats()
 
     result = []
     for c in containers:
@@ -94,13 +94,13 @@ async def list_containers_grouped(
     group_by: str = Query(default="host", description="Group by: 'host' or 'stack'"),
 ) -> Dict[str, Dict[str, List[ContainerInfo]]]:
     """List containers grouped by host and compose project, or by Docker Swarm stack."""
-    containers = await api.collector.get_all_containers(refresh=refresh)
+    containers = await app_state.collector.get_all_containers(refresh=refresh)
     
     if status:
         containers = [c for c in containers if c.status == status]
     
     # Fetch latest stats for all containers (single query)
-    latest_stats = await api.logstore.get_latest_container_stats()
+    latest_stats = await app_state.logstore.get_latest_container_stats()
     
     # Enrich containers with stats
     for container in containers:
@@ -119,7 +119,7 @@ async def list_containers_grouped(
         # Build stack_services_map only for name resolution (not pre-population)
         stack_services_map: Dict[str, List[str]] = {}
         if swarm_manager_host:
-            manager_client = api.collector.clients.get(swarm_manager_host)
+            manager_client = app_state.collector.clients.get(swarm_manager_host)
             if manager_client:
                 try:
                     stack_services_map = await manager_client.get_swarm_stacks()
@@ -244,7 +244,7 @@ async def list_containers_grouped(
 @router.get("/api/containers/{host}/{container_id}/stats")
 async def get_container_stats(host: str, container_id: str) -> Dict[str, Any]:
     """Get current stats for a container."""
-    stats = await api.collector.get_container_stats(host, container_id)
+    stats = await app_state.collector.get_container_stats(host, container_id)
     if not stats:
         raise HTTPException(status_code=404, detail="Container not found")
     return stats
@@ -267,9 +267,9 @@ async def get_container_metrics(
 ) -> Dict[str, Any]:
     """Return CPU%, memory% and error-count time series for a container."""
     hours, interval = _PERIOD_MAP.get(period, _PERIOD_MAP["7d"])
-    if not api.logstore:
+    if not app_state.logstore:
         return {"cpu": [], "memory": [], "errors": []}
-    return await api.logstore.get_container_metrics_timeseries(container_id, hours, interval)
+    return await app_state.logstore.get_container_metrics_timeseries(container_id, hours, interval)
 
 
 @router.get("/api/containers/{host}/{container_id}/logs")
@@ -279,7 +279,7 @@ async def get_container_logs(
     tail: int = Query(default=200, ge=1, le=10000)
 ) -> List[Dict[str, Any]]:
     """Get live logs for a container."""
-    logs = await api.collector.get_container_logs_live(host, container_id, tail=tail)
+    logs = await app_state.collector.get_container_logs_live(host, container_id, tail=tail)
     return logs
 
 
@@ -288,7 +288,7 @@ async def get_container_env(host: str, container_id: str, request: Request) -> D
     """Get environment variables for a container by running printenv inside it."""
     if getattr(request.state, "role", "") != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
-    env_data = await api.collector.get_container_env(host, container_id)
+    env_data = await app_state.collector.get_container_env(host, container_id)
     if not env_data:
         raise HTTPException(status_code=404, detail="Container not found")
     return env_data
@@ -307,12 +307,12 @@ async def execute_container_action(request: ActionRequest) -> ActionResult:
     # name vs actual hostname).  Try an exact match first, then fall back to a
     # case-insensitive short-hostname comparison across all online agents.
     agent_id = request.host
-    agent_online = await api.actions_queue.is_agent_online(agent_id)
+    agent_online = await app_state.actions_queue.is_agent_online(agent_id)
 
     if not agent_online:
         short_host = request.host.split('.')[0].lower()
-        for agent in await api.actions_queue.get_agents():
-            if await api.actions_queue.is_agent_online(agent.agent_id):
+        for agent in await app_state.actions_queue.get_agents():
+            if await app_state.actions_queue.is_agent_online(agent.agent_id):
                 if agent.agent_id.split('.')[0].lower() == short_host:
                     agent_id = agent.agent_id
                     agent_online = True
@@ -320,7 +320,7 @@ async def execute_container_action(request: ActionRequest) -> ActionResult:
 
     if agent_online:
         # Use the actions queue - agent will pick up and execute the action
-        action_obj = await api.actions_queue.create_action(
+        action_obj = await app_state.actions_queue.create_action(
             agent_id=agent_id,
             action_type=ActionType.CONTAINER_ACTION,
             payload={
@@ -330,7 +330,7 @@ async def execute_container_action(request: ActionRequest) -> ActionResult:
         )
         
         # Wait for the action to complete (with timeout)
-        completed_action = await api.actions_queue.wait_for_action(action_obj.id, timeout=30.0)
+        completed_action = await app_state.actions_queue.wait_for_action(action_obj.id, timeout=30.0)
         
         if not completed_action:
             return ActionResult(
@@ -348,7 +348,7 @@ async def execute_container_action(request: ActionRequest) -> ActionResult:
         )
     
     # No agent online - try direct execution via collector
-    success, message = await api.collector.execute_action(
+    success, message = await app_state.collector.execute_action(
         request.host, 
         request.container_id, 
         request.action.value
@@ -373,7 +373,7 @@ async def remove_stack(stack_name: str, host: Optional[str] = Query(default=None
     
     if not target_host:
         # Fallback: find host from containers belonging to this stack
-        containers = await api.collector.get_all_containers(refresh=True)
+        containers = await app_state.collector.get_all_containers(refresh=True)
         stack_containers = [
             c for c in containers 
             if c.labels.get("com.docker.swarm.stack.namespace") == stack_name
@@ -385,7 +385,7 @@ async def remove_stack(stack_name: str, host: Optional[str] = Query(default=None
         raise HTTPException(status_code=404, detail=f"No host found to remove stack '{stack_name}'")
     
     # Execute stack removal
-    client = api.collector.clients.get(target_host)
+    client = app_state.collector.clients.get(target_host)
     if not client:
         raise HTTPException(status_code=404, detail=f"Host '{target_host}' not found")
     
@@ -393,15 +393,15 @@ async def remove_stack(stack_name: str, host: Optional[str] = Query(default=None
 
     if success:
         # Reset pipeline state so the stack shows as undeployed
-        repo_name = api.pipeline_state.find_repo_by_stack(stack_name)
+        repo_name = app_state.pipeline_state.find_repo_by_stack(stack_name)
         if not repo_name:
             # Standalone build/test/deploy actions may not have project metadata.
             repo_name = next((
-                name for name, _ in api.pipeline_state.items()
+                name for name, _ in app_state.pipeline_state.items()
                 if StackDeployer._repo_to_stack_name(name) == stack_name
             ), None)
         if repo_name:
-            api.pipeline_state.reset_after_stack_removal(repo_name)
+            app_state.pipeline_state.reset_after_stack_removal(repo_name)
         from .stacks import invalidate_deployed_tags_cache
         invalidate_deployed_tags_cache()
         return {"success": True, "message": message, "stack_name": stack_name}
@@ -418,12 +418,12 @@ async def remove_service(
     target_host = host or _get_swarm_manager_host()
     if not target_host:
         # Fallback to first available client
-        target_host = next(iter(api.collector.clients.keys()), None)
+        target_host = next(iter(app_state.collector.clients.keys()), None)
     
     if not target_host:
         raise HTTPException(status_code=404, detail="No host available")
     
-    client = api.collector.clients.get(target_host)
+    client = app_state.collector.clients.get(target_host)
     if not client:
         raise HTTPException(status_code=404, detail=f"Host '{target_host}' not found")
     
@@ -452,16 +452,16 @@ async def update_service_image(
     target_host = host or _get_swarm_manager_host()
     if not target_host:
         # Fallback to first available client
-        target_host = next(iter(api.collector.clients.keys()), None)
+        target_host = next(iter(app_state.collector.clients.keys()), None)
         logger.info("[API] Using fallback host", target_host=target_host)
     
     if not target_host:
         logger.error("[API] No host available for service update")
         raise HTTPException(status_code=404, detail="No host available")
     
-    client = api.collector.clients.get(target_host)
+    client = app_state.collector.clients.get(target_host)
     if not client:
-        logger.error("[API] Host not found", target_host=target_host, available_hosts=list(api.collector.clients.keys()))
+        logger.error("[API] Host not found", target_host=target_host, available_hosts=list(app_state.collector.clients.keys()))
         raise HTTPException(status_code=404, detail=f"Host '{target_host}' not found")
     
     client_type = type(client).__name__
@@ -507,10 +507,10 @@ async def get_service_logs(
     # Find a client that can access the service
     client = None
     if host:
-        client = api.collector.clients.get(host)
+        client = app_state.collector.clients.get(host)
     else:
         # Use the first available client (manager node)
-        for name, c in api.collector.clients.items():
+        for name, c in app_state.collector.clients.items():
             client = c
             break
     
@@ -548,9 +548,9 @@ async def get_service_tasks(
     """
     client = None
     if host:
-        client = api.collector.clients.get(host)
+        client = app_state.collector.clients.get(host)
     else:
-        for name, c in api.collector.clients.items():
+        for name, c in app_state.collector.clients.items():
             client = c
             break
 

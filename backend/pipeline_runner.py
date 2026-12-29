@@ -6,11 +6,11 @@ deployer lookup, the chain itself (_trigger_pipeline) and the auto-build
 entry point used by both the poller and the webhook.
 
 App state (settings, the service clients, the action registries, ...) lives in
-backend.api and is read as ``api.<name>`` at call time, so the lifespan hook
-and tests patching backend.api reach this code too.
+backend.app_state and is read as ``app_state.<name>`` at call time, so the
+lifespan hook and tests patching backend.app_state reach this code too.
 
-Tests patch _trigger_pipeline, _get_deployer_and_host and asyncio (for the
-poller's sleeps) on backend.api, so those are called through it as well.
+Other modules call _trigger_pipeline and _get_deployer_and_host as
+``pipeline_runner.<name>``, so tests patch them here, once, for every caller.
 """
 
 import asyncio
@@ -22,6 +22,7 @@ from typing import List, Optional
 import structlog
 from fastapi import HTTPException
 
+from . import app_state
 from . import build_hosts
 from . import notifier
 from .config import find_swarm_manager
@@ -40,23 +41,23 @@ _pipeline_tasks = TaskSet()
 
 async def _notify_agent_failure(stage: str, repo_name: str, version: str, error_output: str):
     """Notify the LLM agent of a build/test/deploy failure so it can investigate and act."""
-    if api.llm_agent is None:
+    if app_state.llm_agent is None:
         logger.debug("LLM agent not configured, skipping failure notification")
         return
     try:
-        await api.llm_agent.handle_failure(stage, repo_name, version, error_output)
+        await app_state.llm_agent.handle_failure(stage, repo_name, version, error_output)
     except Exception as e:
         logger.error("LLM agent failure handling error",
                      stage=stage, repo=repo_name,
                      error_type=type(e).__name__, error=str(e))
-        api.llm_agent._report_system_error(
+        app_state.llm_agent._report_system_error(
             "agent", type(e).__name__, str(e),
             action="notify_agent_failure", stage=stage, repo=repo_name)
 
 
 def _get_swarm_manager_host() -> Optional[str]:
     """Return the swarm manager host name, or None if not configured."""
-    manager = find_swarm_manager(api.settings.hosts)
+    manager = find_swarm_manager(app_state.settings.hosts)
     return manager.name if manager else None
 
 
@@ -76,14 +77,14 @@ def _set_pipeline(
     Pass an explicit value (including None) to override; omit to inherit from the current state.
     If log_lines is provided, updates the last_log for the current stage.
     """
-    api.pipeline_state.set_pipeline(
+    app_state.pipeline_state.set_pipeline(
         repo_name, stage, status, version,
         build_id=build_id, test_id=test_id, qa_id=qa_id, deploy_id=deploy_id,
     )
     # "done" is how a successful deploy is recorded; its log is the deploy's.
     log_stage = "deploy" if stage == "done" else stage
     if log_lines and log_stage in ("build", "test", "qa", "deploy"):
-        api.pipeline_state.update_log(repo_name, log_stage, log_lines)
+        app_state.pipeline_state.update_log(repo_name, log_stage, log_lines)
     run_history.recorder.observe_pipeline(
         repo_name, stage, status, version,
         action_ids={"build": build_id, "test": test_id, "qa": qa_id, "deploy": deploy_id},
@@ -99,11 +100,11 @@ def _set_pipeline(
 
 def _run_history_log_source(repo_name: str, stage: str, action_id: Optional[str]) -> Optional[List[str]]:
     """Log lines of a run that closed without passing them (pipeline exception path)."""
-    if not action_id and api.pipeline_state is not None:
-        entry = api.pipeline_state.get(repo_name)
+    if not action_id and app_state.pipeline_state is not None:
+        entry = app_state.pipeline_state.get(repo_name)
         if entry and stage in entry.stages:
             action_id = entry.stages[stage].action_id
-    action = api._background_actions.get(action_id) if action_id else None
+    action = app_state._background_actions.get(action_id) if action_id else None
     return list(action.output_lines) if action else None
 
 
@@ -112,7 +113,7 @@ def _involves_cancelled_action(*action_ids) -> bool:
     for action_id in action_ids:
         if action_id is _UNSET or not action_id:
             continue
-        action = api._background_actions.get(action_id)
+        action = app_state._background_actions.get(action_id)
         if action is not None and (action.cancel_event.is_set() or action.status == "cancelled"):
             return True
     return False
@@ -120,22 +121,22 @@ def _involves_cancelled_action(*action_ids) -> bool:
 
 def _get_deployer_and_host():
     """Helper to get deployer instance and host name."""
-    if not api.collector.clients:
+    if not app_state.collector.clients:
         raise HTTPException(status_code=500, detail="No host clients available")
 
     host_name = None
     host_client = None
 
-    for name, client in api.collector.clients.items():
+    for name, client in app_state.collector.clients.items():
         if hasattr(client, 'config') and getattr(client.config, 'swarm_manager', False):
             host_name = name
             host_client = client
             break
 
     if not host_client:
-        host_name, host_client = next(iter(api.collector.clients.items()))
+        host_name, host_client = next(iter(app_state.collector.clients.items()))
 
-    return StackDeployer(api.settings.github, host_client), host_name
+    return StackDeployer(app_state.settings.github, host_client), host_name
 
 
 async def _get_build_deployer(repo_name: str):
@@ -144,17 +145,17 @@ async def _get_build_deployer(repo_name: str):
     Same as _get_deployer_and_host() unless extra build hosts are configured;
     deploys always use _get_deployer_and_host().
     """
-    deployer, host_name = api._get_deployer_and_host()
+    deployer, host_name = _get_deployer_and_host()
     return await build_hosts.pick_build_deployer(
-        repo_name, deployer, host_name, getattr(api.settings, "github", None))
+        repo_name, deployer, host_name, getattr(app_state.settings, "github", None))
 
 
 def invalidate_buildable_cache(repo_name: str = None):
     """Clear buildable cache (after clone/pull that may change compose file)."""
     if repo_name:
-        api._buildable_cache.pop(repo_name, None)
+        app_state._buildable_cache.pop(repo_name, None)
     else:
-        api._buildable_cache.clear()
+        app_state._buildable_cache.clear()
 
 
 def _acquire_build_lock(repo_name: str) -> bool:
@@ -169,9 +170,9 @@ def _acquire_build_lock(repo_name: str) -> bool:
     absent until the poller has actually observed the repo, so a manual
     trigger never tricks the poller into thinking the SHA changed.
     """
-    state = api._auto_build_state.get(repo_name)
+    state = app_state._auto_build_state.get(repo_name)
     if state is None:
-        api._auto_build_state[repo_name] = {"building": True}
+        app_state._auto_build_state[repo_name] = {"building": True}
         return True
     if state.get("building"):
         return False
@@ -180,8 +181,8 @@ def _acquire_build_lock(repo_name: str) -> bool:
 
 
 def _release_build_lock(repo_name: str):
-    if repo_name in api._auto_build_state:
-        api._auto_build_state[repo_name]["building"] = False
+    if repo_name in app_state._auto_build_state:
+        app_state._auto_build_state[repo_name]["building"] = False
 
 
 AUTO_BUILD_POLL_INTERVAL = 10  # seconds – repo checks are batched so this is cheap
@@ -208,7 +209,7 @@ def _start_stage_action(action_type: str, repo_name: str, host: Optional[str] = 
     action = BackgroundAction(str(uuid.uuid4())[:8], action_type, repo_name)
     action.host = host
     action.task = asyncio.current_task()
-    register_action(api._background_actions, action)
+    register_action(app_state._background_actions, action)
     return action
 
 
@@ -246,7 +247,7 @@ async def _passes_gate(transition: str, repo_name: str, version: Optional[str], 
     "auto" and "auto_with_success" always pass; the decision of the other
     modes ("manual", "agent") is recorded in the pipeline state.
     """
-    config = api.pipeline_state.get_transition_config(repo_name, transition)
+    config = app_state.pipeline_state.get_transition_config(repo_name, transition)
     # The state manager returns {} for an unconfigured transition. Never
     # interpret a malformed policy as permission to deploy.
     mode = config.get("mode") if isinstance(config, dict) else None
@@ -257,15 +258,15 @@ async def _passes_gate(transition: str, repo_name: str, version: Optional[str], 
     if mode == "manual":
         approved, reason = False, manual_reason
     elif mode == "agent":
-        if api.llm_agent:
-            approved, reason = await api.llm_agent.evaluate_gate(
+        if app_state.llm_agent:
+            approved, reason = await app_state.llm_agent.evaluate_gate(
                 transition, repo_name, version or "", output)
         else:
             approved, reason = False, "Agent gate unavailable: no LLM configured"
     else:
         mode = "invalid"
         approved, reason = False, "Invalid transition mode"
-    api.pipeline_state.record_gate(repo_name, transition, approved, reason, version=version)
+    app_state.pipeline_state.record_gate(repo_name, transition, approved, reason, version=version)
     logger.info("Pipeline gate evaluated", repo=repo_name, transition=transition, mode=mode,
                 approved=approved, reason=(reason or "")[:200])
     return approved
@@ -293,7 +294,7 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
     run_history.begin_pipeline()
 
     try:
-        deployer, host_name = api._get_deployer_and_host()
+        deployer, host_name = _get_deployer_and_host()
     except Exception as e:
         logger.error("Pipeline: no host available", repo=repo_name, error=str(e))
         _set_pipeline(repo_name, "build", "failed", version, build_id=None, test_id=None, deploy_id=None)
@@ -312,7 +313,7 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
     invalidate_buildable_cache(repo_name)
     try:
         buildable = await deployer.has_build_config(repo_name)
-        api._buildable_cache[repo_name] = buildable
+        app_state._buildable_cache[repo_name] = buildable
     except Exception as e:
         logger.warning("Failed to check build config, assuming buildable",
                        repo=repo_name, error=str(e))
@@ -320,13 +321,13 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
 
     initial_stage = "build" if buildable else "test"
     _set_pipeline(repo_name, initial_stage, "running", version, build_id=None, test_id=None, deploy_id=None)
-    api.pipeline_state.set_skip_build(repo_name, not buildable)
+    app_state.pipeline_state.set_skip_build(repo_name, not buildable)
 
     # Set project and stack metadata
     stack_name = StackDeployer._repo_to_stack_name(repo_name)
-    api.pipeline_state.set_project_info(repo_name, project_name=repo_name, stack_name=stack_name)
+    app_state.pipeline_state.set_project_info(repo_name, project_name=repo_name, stack_name=stack_name)
     # Clear previous gate decisions for new pipeline run
-    api.pipeline_state.clear_gates(repo_name)
+    app_state.pipeline_state.clear_gates(repo_name)
 
     # Determine build version param: exact "1.0.5" or auto-increment "1.0"
     build_version = version if version else "1.0"
@@ -343,7 +344,7 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
             if buildable:
                 build_action = _start_stage_action("build", repo_name, build_host)
                 build_id = build_action.id
-                api.pipeline_state.get_or_create(repo_name).stages["build"].action_id = build_id
+                app_state.pipeline_state.get_or_create(repo_name).stages["build"].action_id = build_id
 
                 logger.info("Pipeline: starting build", repo=repo_name, action_id=build_id,
                             version=build_version, tag=tag)
@@ -360,10 +361,10 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
 
                 # Extract version from build output, or use provided version
                 built_version = _extract_version_from_output(build_action.output_lines) or version
-                api.pipeline_state.update_version(repo_name, "build", built_version)
-                api.pipeline_state.update_log(repo_name, "build", build_action.output_lines)
+                app_state.pipeline_state.update_version(repo_name, "build", built_version)
+                app_state.pipeline_state.update_log(repo_name, "build", build_action.output_lines)
                 # Mark build stage as success with current_version
-                api.pipeline_state.set_stage(repo_name, "build", "success", built_version, action_id=build_id, log_lines=build_action.output_lines)
+                app_state.pipeline_state.set_stage(repo_name, "build", "success", built_version, action_id=build_id, log_lines=build_action.output_lines)
                 run_history.recorder.observe(repo_name, "build", "success", built_version,
                                              action_id=build_id, log_lines=build_action.output_lines)
                 logger.info("Pipeline: build succeeded", repo=repo_name, version=built_version)
@@ -406,7 +407,7 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
 
             # ── Optional Step 2.5: QA deploy (when test_to_deploy.qa_enabled) ──
             qa_id = None
-            _td_cfg = api.pipeline_state.get_transition_config(repo_name, "test_to_deploy")
+            _td_cfg = app_state.pipeline_state.get_transition_config(repo_name, "test_to_deploy")
             if _td_cfg and _td_cfg.get("qa_enabled", False):
                 qa_action = _start_stage_action("qa-deploy", repo_name)
                 qa_id = qa_action.id
@@ -415,7 +416,7 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
 
                 logger.info("Pipeline: starting QA deploy", repo=repo_name, action_id=qa_id, tag=deploy_tag)
                 qa_result = await deploy_stage_with_rollback(
-                    deployer, api.pipeline_state, repo_name, ssh_url, version=built_version,
+                    deployer, app_state.pipeline_state, repo_name, ssh_url, version=built_version,
                     tag=deploy_tag, qa=True,
                     output_callback=qa_action.append_output,
                     cancel_event=qa_action.cancel_event,
@@ -452,7 +453,7 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
 
             logger.info("Pipeline: starting deploy", repo=repo_name, action_id=deploy_id, tag=deploy_tag)
             deploy_result = await deploy_stage_with_rollback(
-                deployer, api.pipeline_state, repo_name, ssh_url, version=built_version,
+                deployer, app_state.pipeline_state, repo_name, ssh_url, version=built_version,
                 tag=deploy_tag,
                 output_callback=deploy_action.append_output,
                 cancel_event=deploy_action.cancel_event,
@@ -467,11 +468,11 @@ async def _trigger_pipeline(repo_name: str, ssh_url: str, version: str = None, t
         except Exception as e:
             logger.exception("Pipeline failed", repo=repo_name, error=str(e))
             # The interrupted stage would otherwise count as running forever
-            for action in api._background_actions.values():
+            for action in app_state._background_actions.values():
                 if action.task is asyncio.current_task() and action.status == "running":
                     action.append_output(f"{type(e).__name__}: {e}")
                     action.status = "failed"
-            current_stage = api.pipeline_state.get_legacy(repo_name).get("stage", "build")
+            current_stage = app_state.pipeline_state.get_legacy(repo_name).get("stage", "build")
             _set_pipeline(repo_name, current_stage, "failed", built_version)
         finally:
             _release_build_lock(repo_name)
@@ -488,13 +489,13 @@ _SEEN_SHAS_KEEP = 20
 
 def _github_webhook_secret() -> str:
     """The push webhook secret, or "" when the webhook is not configured."""
-    return getattr(getattr(api.settings, "github", None), "webhook_secret", None) or ""
+    return getattr(getattr(app_state.settings, "github", None), "webhook_secret", None) or ""
 
 
 def _auto_build_poll_interval() -> int:
     """Seconds between poller runs: longer once the webhook delivers pushes."""
     if _github_webhook_secret():
-        configured = getattr(api.settings.github, "webhook_poll_interval", 0) or 0
+        configured = getattr(app_state.settings.github, "webhook_poll_interval", 0) or 0
         return max(AUTO_BUILD_POLL_INTERVAL, int(configured))
     return AUTO_BUILD_POLL_INTERVAL
 
@@ -532,11 +533,11 @@ async def _auto_build_commit(owner: str, name: str, ssh_url: str, sha: str,
     de-duplicates concurrent triggers.  Callers have checked that ``sha`` is
     new and that no build is running.  Returns True if a pipeline started.
     """
-    state = api._auto_build_state.setdefault(name, {"building": False})
+    state = app_state._auto_build_state.setdefault(name, {"building": False})
     untagged_count = len(untagged_data.get("untagged_commits", []))
     state["untagged_commits"] = untagged_count
 
-    _vb_cfg = api.pipeline_state.get_transition_config(name, "version_to_build")
+    _vb_cfg = app_state.pipeline_state.get_transition_config(name, "version_to_build")
     _vb_mode = _vb_cfg.get("mode", "auto_with_success") if _vb_cfg else "auto_with_success"
     if _vb_mode == "manual":
         logger.info("Auto-build skipped (version→build set to manual)", repo=name, source=source)
@@ -556,12 +557,12 @@ async def _auto_build_commit(owner: str, name: str, ssh_url: str, sha: str,
     latest_tag_info = untagged_data.get("latest_tag")
     if untagged_count > 0:
         try:
-            next_ver = await api.github_service.get_next_version(owner, name)
+            next_ver = await app_state.github_service.get_next_version(owner, name)
             new_tag = f"v{next_ver}"
-            tag_result = await api.github_service.create_tag(owner, name, new_tag, sha)
+            tag_result = await app_state.github_service.create_tag(owner, name, new_tag, sha)
             if tag_result.get("success"):
                 logger.info("Auto-tagged new commit", repo=name, tag=new_tag, sha=sha[:7])
-                return await api._trigger_pipeline(name, ssh_url, version=next_ver, tag=new_tag)
+                return await _trigger_pipeline(name, ssh_url, version=next_ver, tag=new_tag)
             logger.error("Failed to auto-tag", repo=name, error=tag_result.get("error"))
         except Exception as tag_err:
             logger.error("Auto-tag failed", repo=name, error=str(tag_err))
@@ -569,8 +570,8 @@ async def _auto_build_commit(owner: str, name: str, ssh_url: str, sha: str,
     if latest_tag_info:
         tag_name = latest_tag_info.get("name", "")
         version = tag_name.lstrip("v")
-        return await api._trigger_pipeline(name, ssh_url, version=version, tag=tag_name)
-    return await api._trigger_pipeline(name, ssh_url)
+        return await _trigger_pipeline(name, ssh_url, version=version, tag=tag_name)
+    return await _trigger_pipeline(name, ssh_url)
 
 
 async def auto_build_poller():
@@ -581,9 +582,8 @@ async def auto_build_poller():
     - Checks remaining repos concurrently via asyncio.gather.
     """
     run_history.set_trigger("auto", actor="auto-build")
-    # Both sleeps go through backend.api's asyncio, which tests replace to
-    # drive the loop one poll at a time.
-    await api.asyncio.sleep(10)
+    # Tests replace this module's asyncio to drive the loop one poll at a time.
+    await asyncio.sleep(10)
 
     # Track last known pushed_at per repo to cheaply skip unchanged ones
     _pushed_at_cache: dict[str, str] = {}
@@ -599,8 +599,8 @@ async def auto_build_poller():
         owner, name, ssh_url = repo["owner"], repo["name"], repo["ssh_url"]
 
         try:
-            commits_task = api.github_service.get_repo_commits(owner, name, per_page=1)
-            untagged_task = api.github_service.get_untagged_commits(owner, name, limit=20)
+            commits_task = app_state.github_service.get_repo_commits(owner, name, per_page=1)
+            untagged_task = app_state.github_service.get_untagged_commits(owner, name, limit=20)
             commits_data, untagged_data = await asyncio.gather(commits_task, untagged_task)
         except Exception as e:
             logger.warning("Failed to fetch commit data for repo", repo=name, error=str(e))
@@ -616,13 +616,13 @@ async def auto_build_poller():
 
         latest_sha = commits[0]["sha"]
         untagged_count = len(untagged_data.get("untagged_commits", []))
-        state = api._auto_build_state.get(name)
+        state = app_state._auto_build_state.get(name)
 
         # First observation of this repo (or only the build lock has touched it
         # so far via a manual trigger) — record the SHA without firing a build.
         if state is None or "last_sha" not in state:
             if state is None:
-                api._auto_build_state[name] = {
+                app_state._auto_build_state[name] = {
                     "last_sha": latest_sha,
                     "building": False,
                     "untagged_commits": untagged_count,
@@ -654,8 +654,8 @@ async def auto_build_poller():
 
     while True:
         try:
-            if api.github_service and api.github_service.is_configured():
-                repos = await api.github_service.get_starred_repos()
+            if app_state.github_service and app_state.github_service.is_configured():
+                repos = await app_state.github_service.get_starred_repos()
 
                 # Fast-filter: skip repos whose pushed_at hasn't changed
                 repos_to_check = []
@@ -663,7 +663,7 @@ async def auto_build_poller():
                     name = repo["name"]
                     pushed_at = repo.get("pushed_at", "")
                     prev = _pushed_at_cache.get(name)
-                    _st = api._auto_build_state.get(name) or {}
+                    _st = app_state._auto_build_state.get(name) or {}
                     recheck = (_st.get("recheck")
                                or _st.get("recheck_until", 0.0) > time.monotonic())
                     if prev is not None and prev == pushed_at and not recheck:
@@ -686,10 +686,4 @@ async def auto_build_poller():
         except Exception as e:
             logger.error("Auto-build poller error", error=str(e))
 
-        await api.asyncio.sleep(_auto_build_poll_interval())
-
-
-# Imported last: backend.api imports this module while it initializes, and
-# ``api`` is only used at call time above.  This way the module can also be
-# imported first, before backend.api.
-from . import api  # noqa: E402
+        await asyncio.sleep(_auto_build_poll_interval())

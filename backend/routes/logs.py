@@ -2,8 +2,8 @@
 
 /api/logs/*, /api/ai/status and /api/tasks/create.
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 from datetime import datetime, timedelta
@@ -17,7 +17,7 @@ from shared.clock import utcnow
 from ..models import (
     LogSearchQuery, LogSearchResult
 )
-from .. import api
+from .. import app_state
 
 logger = structlog.get_logger()
 
@@ -29,7 +29,7 @@ router = APIRouter()
 @router.post("/api/logs/search", response_model=LogSearchResult)
 async def search_logs(query: LogSearchQuery) -> LogSearchResult:
     """Search logs with filters."""
-    return await api.logstore.search_logs(query)
+    return await app_state.logstore.search_logs(query)
 
 
 @router.get("/api/logs/search")
@@ -64,7 +64,7 @@ async def search_logs_get(
         from_=from_,
         sort_order=sort_order,
     )
-    return await api.logstore.search_logs(query)
+    return await app_state.logstore.search_logs(query)
 
 
 # ============== AI Query ==============
@@ -81,7 +81,7 @@ async def ai_search_logs(request: Dict[str, str]) -> Dict[str, Any]:
     ai = get_ai_service()
     
     # Get available metadata for better AI context (RAG)
-    metadata = await api.logstore.get_available_metadata()
+    metadata = await app_state.logstore.get_available_metadata()
     
     # Convert natural language to query params with metadata context
     params = await ai.convert_to_query(natural_query, metadata)
@@ -117,7 +117,7 @@ async def ai_search_logs(request: Dict[str, str]) -> Dict[str, Any]:
         sort_order=params.get("sort_order") if params.get("sort_order") in ("asc", "desc") else "desc",
     )
     
-    result = await api.logstore.search_logs(query)
+    result = await app_state.logstore.search_logs(query)
     
     return {
         "query_params": params,
@@ -155,7 +155,7 @@ async def get_similar_logs_count(request: Dict[str, Any]) -> Dict[str, Any]:
     if not message:
         return {"count": 0}
     
-    count = await api.logstore.count_similar_logs(message, container_name, hours)
+    count = await app_state.logstore.count_similar_logs(message, container_name, hours)
     
     return {"count": count}
 
@@ -191,11 +191,11 @@ async def create_agent_task(request: Dict[str, Any]) -> Dict[str, Any]:
     if not project:
         raise HTTPException(status_code=400, detail="project is required")
 
-    if not api.llm_agent:
+    if not app_state.llm_agent:
         raise HTTPException(status_code=500, detail="LLM agent not configured")
 
     try:
-        result = await api.llm_agent.handle_log_analysis(task, project)
+        result = await app_state.llm_agent.handle_log_analysis(task, project)
         return {"ok": True, "response": result[:2000] if result else ""}
     except Exception as e:
         logger.error("Task creation via LLM agent failed", project=project, error=str(e))

@@ -1,7 +1,7 @@
 """In-memory record of a background build, test or deploy action.
 
 The registry of running and recent actions (``_background_actions``) is app
-state and lives in backend.api.
+state and lives in backend.app_state.
 """
 
 import asyncio

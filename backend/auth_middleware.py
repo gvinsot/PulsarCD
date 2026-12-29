@@ -5,8 +5,8 @@ webhooks; token revocation; the client address used for rate limiting.
 backend.api registers auth_middleware on the app.
 
 App state (settings, the service clients, the action registries, ...) lives in
-backend.api and is read as ``api.<name>`` at call time, so the lifespan hook
-and tests patching backend.api reach this code too.
+backend.app_state and is read as ``app_state.<name>`` at call time, so the
+lifespan hook and tests patching backend.app_state reach this code too.
 """
 
 import hmac
@@ -20,7 +20,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from .auth import AUTH_SOURCE_GOOGLE, AUTH_SOURCE_LOCAL, decode_token
-from . import operator_addresses, run_history
+from . import app_state, operator_addresses, run_history
 
 logger = structlog.get_logger()
 
@@ -186,7 +186,7 @@ async def _authenticate_agent(request: Request, auth_header: str):
     single shared key is accepted (see the startup warning in lifespan).
     """
     presented = auth_header[7:] if auth_header.startswith("Bearer ") else ""
-    agent_keys = getattr(api.settings.auth, "agent_keys", None) or {}
+    agent_keys = getattr(app_state.settings.auth, "agent_keys", None) or {}
 
     if agent_keys:
         agent_id = await _extract_agent_id(request)
@@ -202,7 +202,7 @@ async def _authenticate_agent(request: Request, auth_header: str):
         request.state.agent_id = agent_id
         return None
 
-    if not _agent_key_matches(presented, api.settings.auth.agent_key):
+    if not _agent_key_matches(presented, app_state.settings.auth.agent_key):
         logger.warning("Agent key rejected", path=request.url.path, method=request.method)
         return JSONResponse(status_code=401, content={"detail": "Invalid agent key"})
     return None
@@ -210,7 +210,7 @@ async def _authenticate_agent(request: Request, auth_header: str):
 
 def _authenticate_edge(auth_header: str):
     """Authenticate the edge proxy; return an error response or None if valid."""
-    expected = getattr(getattr(api.settings, "auth", None), "edge_key", "") or ""
+    expected = getattr(getattr(app_state.settings, "auth", None), "edge_key", "") or ""
     if not expected:
         # Nothing to compare against: answering 401 would look like a wrong key
         # on the edge side, when the deployment simply never set one.
@@ -273,8 +273,8 @@ def _identity_store(payload: Dict[str, Any]):
     as local, which is what it was.
     """
     if payload.get("auth") == AUTH_SOURCE_GOOGLE:
-        return api.email_allowlist
-    return api.user_manager
+        return app_state.email_allowlist
+    return app_state.user_manager
 
 
 def _token_is_revoked(payload: Dict[str, Any]) -> bool:
@@ -369,7 +369,7 @@ async def auth_middleware(request: Request, call_next):
     if not token:
         return JSONResponse(status_code=401, content={"detail": "Not authenticated"})
     try:
-        payload = decode_token(token, api.settings.auth.jwt_secret)
+        payload = decode_token(token, app_state.settings.auth.jwt_secret)
     except jwt.PyJWTError as e:
         logger.warning("JWT authentication failed", error=str(e), path=path)
         return JSONResponse(status_code=401, content={"detail": "Invalid or expired token"})
@@ -413,9 +413,3 @@ async def auth_middleware(request: Request, call_next):
             return JSONResponse(status_code=403, content={"detail": "Admin access required"})
 
     return await call_next(request)
-
-
-# Imported last: backend.api imports this module while it initializes, and
-# ``api`` is only used at call time above.  This way the module can also be
-# imported first, before backend.api.
-from . import api  # noqa: E402

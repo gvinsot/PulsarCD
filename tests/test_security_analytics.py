@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-import backend.api as api_module
+from backend import app_state
 from backend import security_analytics as sec
 
 
@@ -484,7 +484,7 @@ class TestSecurityApi:
     def test_overview(self, client, auth_headers):
         payload = sec.empty_overview(360, True, datetime(2026, 9, 19))
         mock = AsyncMock(return_value=payload)
-        with patch.object(api_module.logstore, "get_security_overview", mock):
+        with patch.object(app_state.logstore, "get_security_overview", mock):
             resp = client.get("/api/security/overview?minutes=360&include_internal=true",
                               headers=auth_headers)
         assert resp.status_code == 200
@@ -499,7 +499,7 @@ class TestSecurityApi:
     def test_ip_events(self, client, auth_headers):
         events = [{"timestamp": "2026-09-19T17:00:00", "event": "request", "status": 404}]
         mock = AsyncMock(return_value=events)
-        with patch.object(api_module.logstore, "get_security_ip_events", mock):
+        with patch.object(app_state.logstore, "get_security_ip_events", mock):
             resp = client.get("/api/security/ips/2a01:0e0a::0001?minutes=60", headers=auth_headers)
         assert resp.status_code == 200
         assert resp.json() == {"ip": "2a01:e0a::1", "internal": False,
@@ -513,7 +513,7 @@ class TestSecurityApi:
     def test_a_picked_bucket_is_passed_as_a_range(self, client, auth_headers):
         payload = sec.empty_overview(15, False, datetime(2026, 9, 19))
         mock = AsyncMock(return_value=payload)
-        with patch.object(api_module.logstore, "get_security_overview", mock):
+        with patch.object(app_state.logstore, "get_security_overview", mock):
             resp = client.get("/api/security/overview?minutes=1440&start=2026-09-18T10:15:00Z"
                               "&end=2026-09-18T10:30:00Z", headers=auth_headers)
         assert resp.status_code == 200
@@ -530,7 +530,7 @@ class TestSecurityApi:
 
     def test_ip_events_of_a_range(self, client, auth_headers):
         mock = AsyncMock(return_value=[])
-        with patch.object(api_module.logstore, "get_security_ip_events", mock):
+        with patch.object(app_state.logstore, "get_security_ip_events", mock):
             resp = client.get("/api/security/ips/1.2.3.4?start=2026-09-18T10:15:00Z&end=2026-09-18T10:16:00Z",
                               headers=auth_headers)
         assert resp.status_code == 200
@@ -540,7 +540,7 @@ class TestSecurityApi:
     def test_requests(self, client, auth_headers):
         result = {"events": [], "limit": sec.MAX_REQUESTS}
         mock = AsyncMock(return_value=result)
-        with patch.object(api_module.logstore, "get_security_requests", mock):
+        with patch.object(app_state.logstore, "get_security_requests", mock):
             resp = client.get("/api/security/requests?minutes=360&ip=2a01:0e0a::0001&host=a.io"
                               "&q=env&status=4xx&category=secrets&include_internal=true",
                               headers=auth_headers)
@@ -552,7 +552,7 @@ class TestSecurityApi:
     def test_requests_refuse_invalid_filters(self, client, auth_headers):
         assert client.get("/api/security/requests?ip=nope", headers=auth_headers).status_code == 400
         mock = AsyncMock(side_effect=ValueError("Unknown status filter: teapot"))
-        with patch.object(api_module.logstore, "get_security_requests", mock):
+        with patch.object(app_state.logstore, "get_security_requests", mock):
             resp = client.get("/api/security/requests?status=teapot", headers=auth_headers)
         assert resp.status_code == 400
         assert resp.json()["detail"] == "Unknown status filter: teapot"

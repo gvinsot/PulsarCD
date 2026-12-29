@@ -1,7 +1,7 @@
 """Backup recovery endpoints (/api/admin/recovery/*).
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 import asyncio
@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from ..github_service import StackDeployer
 from .stacks import _ENV_QUERY
-from .. import api
+from .. import app_state
 
 router = APIRouter()
 
@@ -74,7 +74,7 @@ async def restore_env_backup(repo_name: str, revision: str, request: Request,
         if vault is None:
             raise HTTPException(503, "Encrypted backup is disabled")
         content = await asyncio.to_thread(vault.read, "env", env_resource(repo_name, env), revision)
-        success, message = await StackDeployer(api.settings.github).save_env_file(
+        success, message = await StackDeployer(app_state.settings.github).save_env_file(
             repo_name, content.decode("utf-8"), actor=getattr(request.state, "user", "operator"),
             env=env)
         if not success:

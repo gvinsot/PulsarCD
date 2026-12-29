@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-import backend.api as api_module
+from backend import app_state
+from backend.routes import usage as usage_routes
 from backend import usage_analytics as usage
 from backend.config import HostConfig
 from backend.docker_client import DockerAPIClient
@@ -341,8 +342,8 @@ class TestUsageApi:
     def test_overview(self, client, auth_headers):
         payload = usage.empty_overview(360, True, "pulsarcd", ["pulsarcd"], NOW)
         mock = AsyncMock(return_value=payload)
-        with patch.object(api_module.logstore, "get_usage_overview", mock), \
-                patch.object(api_module, "_get_router_stacks", AsyncMock(return_value=ROUTER_STACKS)):
+        with patch.object(app_state.logstore, "get_usage_overview", mock), \
+                patch.object(usage_routes, "_get_router_stacks", AsyncMock(return_value=ROUTER_STACKS)):
             resp = client.get(
                 "/api/usage/overview?minutes=360&include_internal=true&stack=pulsarcd",
                 headers=auth_headers)
@@ -353,8 +354,8 @@ class TestUsageApi:
 
     def test_an_empty_stack_parameter_means_every_stack(self, client, auth_headers):
         mock = AsyncMock(return_value=usage.empty_overview(60, False, None, [], NOW))
-        with patch.object(api_module.logstore, "get_usage_overview", mock), \
-                patch.object(api_module, "_get_router_stacks", AsyncMock(return_value={})):
+        with patch.object(app_state.logstore, "get_usage_overview", mock), \
+                patch.object(usage_routes, "_get_router_stacks", AsyncMock(return_value={})):
             client.get("/api/usage/overview?stack=", headers=auth_headers)
         assert mock.await_args.kwargs["stack"] is None
 

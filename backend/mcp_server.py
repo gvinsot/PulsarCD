@@ -136,7 +136,7 @@ async def _resolve_repo(repo_name: str, ssh_url: Optional[str] = None):
     match, ran ``if branch and owner:`` -- so a malformed URL silently disabled
     branch and commit validation instead of failing.
     """
-    from .api import github_service
+    from .app_state import github_service
 
     repos = await github_service.get_starred_repos()
     wanted = (repo_name or "").strip().lower()
@@ -181,7 +181,7 @@ def _api_error(exc: Exception) -> str:
 @mcp_read.tool(description="List available stacks (starred GitHub repositories)")
 async def list_stacks() -> str:
     """List all starred GitHub repos available as deployable stacks."""
-    from .api import github_service
+    from .app_state import github_service
 
     if not github_service or not github_service.is_configured():
         return json.dumps({"error": "GitHub integration not configured"})
@@ -211,7 +211,7 @@ async def build_stack(
     commit: Optional[str] = None,
 ) -> str:
     """Build a stack image. Returns action_id for tracking."""
-    from .api import github_service
+    from .app_state import github_service
     from .stack_actions import start_build
     run_history.set_trigger("mcp", actor="mcp", commit=commit)
 
@@ -277,7 +277,7 @@ async def deploy_stack(
     ssh_url: Optional[str] = None,
 ) -> str:
     """Deploy a stack. Returns action_id for tracking."""
-    from .api import github_service, pipeline_state
+    from .app_state import github_service, pipeline_state
     from .stack_actions import start_deploy
     run_history.set_trigger("mcp", actor="mcp")
 
@@ -338,7 +338,7 @@ async def test_stack(
     ssh_url: Optional[str] = None,
 ) -> str:
     """Run tests for a stack. Returns action_id for tracking."""
-    from .api import github_service, pipeline_state
+    from .app_state import github_service, pipeline_state
     from .stack_actions import start_test
     run_history.set_trigger("mcp", actor="mcp", commit=commit)
 
@@ -384,7 +384,7 @@ async def list_containers(
     status: Optional[str] = None,
 ) -> str:
     """List containers with optional host and status filters."""
-    from .api import collector
+    from .app_state import collector
 
     containers = await collector.get_all_containers(refresh=False)
 
@@ -422,7 +422,7 @@ async def list_computers() -> str:
     reopen that disclosure through a side door. Every read tool targets a host by
     `name`, which is what this returns.
     """
-    from .api import settings, collector
+    from .app_state import settings, collector
 
     configured_names = {h.name for h in settings.hosts}
     result = [
@@ -457,7 +457,7 @@ async def list_computers() -> str:
 )
 async def get_log_metadata() -> str:
     """Discover available hosts, services, containers and log levels."""
-    from .api import logstore
+    from .app_state import logstore
 
     if not logstore:
         return json.dumps({"error": "Log store not available"})
@@ -563,7 +563,7 @@ async def search_logs(
     logsql: Optional[str] = None,
 ) -> str:
     """Search logs — standard filters or a LogsQL query."""
-    from .api import logstore
+    from .app_state import logstore
     from .models import LogSearchQuery
     from shared.victorialogs import VictoriaLogsError
 
@@ -654,7 +654,7 @@ _ACTION_STATUS_DOCS = (
 
 async def get_action_status(action_id: str) -> str:
     """Get status of a build/deploy action."""
-    from .api import _background_actions, pipeline_state
+    from .app_state import _background_actions, pipeline_state
 
     action = _background_actions.get(action_id)
     if action:
@@ -721,7 +721,7 @@ Returns: action_id, status, lines, offset, returned, total_lines, truncated.
 
 async def get_action_logs(action_id: str, offset: int = 0, limit: int = 200) -> str:
     """Read the output of a background action."""
-    from .api import _background_actions, pipeline_state
+    from .app_state import _background_actions, pipeline_state
 
     offset = max(0, offset)
     limit = max(1, min(limit, 2000))
@@ -791,7 +791,7 @@ async def list_actions(
     limit: int = 20,
 ) -> str:
     """List background actions currently held in memory."""
-    from .api import _background_actions
+    from .app_state import _background_actions
 
     actions = list(_background_actions.values())
     if status:
@@ -834,7 +834,7 @@ async def list_actions(
 )
 async def get_deployed_tags() -> str:
     """Deployed vs built versions across all stacks."""
-    from .api import get_stacks_deployed_tags
+    from .routes.stacks import get_stacks_deployed_tags
 
     try:
         data = await get_stacks_deployed_tags()
@@ -854,7 +854,7 @@ async def get_deployed_tags() -> str:
 )
 async def list_tags(repo_name: str, limit: int = 10) -> str:
     """List a repository's tags."""
-    from .api import github_service
+    from .app_state import github_service
 
     if not github_service or not github_service.is_configured():
         return json.dumps({"error": "GitHub integration not configured"})
@@ -880,7 +880,7 @@ async def list_tags(repo_name: str, limit: int = 10) -> str:
 )
 async def get_next_version(repo_name: str) -> str:
     """Next patch version for a stack."""
-    from .api import github_service
+    from .app_state import github_service
 
     if not github_service or not github_service.is_configured():
         return json.dumps({"error": "GitHub integration not configured"})
@@ -915,7 +915,7 @@ async def get_untagged_commits(
     branch: Optional[str] = None,
 ) -> str:
     """Commits not yet tagged (= not yet built)."""
-    from .api import github_service
+    from .app_state import github_service
 
     if not github_service or not github_service.is_configured():
         return json.dumps({"error": "GitHub integration not configured"})
@@ -943,7 +943,7 @@ async def get_untagged_commits(
 )
 async def get_pipeline_status(repo_name: Optional[str] = None) -> str:
     """Pipeline state for one or every stack."""
-    from .api import pipeline_state
+    from .app_state import pipeline_state
 
     if repo_name:
         state = pipeline_state.get_legacy(repo_name)
@@ -1056,7 +1056,7 @@ async def get_transition_config(
     transition: Optional[str] = None,
 ) -> str:
     """Read per-project pipeline gate configuration."""
-    from .api import pipeline_state
+    from .app_state import pipeline_state
 
     if transition and transition not in _VALID_TRANSITIONS:
         return json.dumps({
@@ -1097,7 +1097,7 @@ async def get_transition_config(
 )
 async def get_health_summary(limit: int = 5) -> str:
     """Aggregate dashboard stats, recurring errors and system errors."""
-    from .api import (
+    from .routes.dashboard import (
         get_dashboard_stats as _api_dashboard_stats,
         get_recurring_errors as _api_recurring_errors,
         get_system_errors as _api_system_errors,
@@ -1159,7 +1159,7 @@ async def trigger_pipeline(
     ssh_url: Optional[str] = None,
 ) -> str:
     """Trigger the full build -> test -> deploy pipeline."""
-    from .api import trigger_pipeline_endpoint
+    from .routes.pipeline import trigger_pipeline_endpoint
     run_history.set_trigger("mcp", actor="mcp")
 
     if bool(tag) == bool(commit):
@@ -1216,7 +1216,7 @@ async def set_transition_config(
     converge_timeout: Optional[int] = None,
 ) -> str:
     """Configure a pipeline gate."""
-    from .api import pipeline_state
+    from .app_state import pipeline_state
 
     if transition not in _VALID_TRANSITIONS:
         return json.dumps({
@@ -1269,7 +1269,7 @@ async def set_transition_config(
 )
 async def cancel_action(action_id: str) -> str:
     """Cancel a running background action."""
-    from .api import cancel_action as _api_cancel_action
+    from .routes.actions import cancel_action as _api_cancel_action
 
     try:
         data = await _api_cancel_action(action_id)
@@ -1376,7 +1376,7 @@ def _patch_env(content: str, updates: Dict[str, str], unset: List[str]):
 )
 async def get_stack_env(repo_name: str, env: str = "prod") -> str:
     """List a stack's .env variables, values redacted."""
-    from .api import settings
+    from .app_state import settings
     from .github_service import StackDeployer
 
     if env not in _ENV_NAMES:
@@ -1437,7 +1437,7 @@ async def set_stack_env(
     env: str = "prod",
 ) -> str:
     """Patch a stack's .env file, key by key."""
-    from .api import settings
+    from .app_state import settings
     from .github_service import StackDeployer
 
     updates = dict(updates or {})
@@ -1533,7 +1533,7 @@ async def set_stack_env(
 )
 async def get_service_tasks(service_name: str, host: Optional[str] = None) -> str:
     """Read the Swarm task states of one service."""
-    from .api import get_service_tasks as _api_get_service_tasks
+    from .routes.containers import get_service_tasks as _api_get_service_tasks
 
     try:
         data = await _api_get_service_tasks(service_name=service_name, host=host)
@@ -1566,7 +1566,7 @@ _CONTAINER_ACTIONS = ("start", "stop", "restart", "pause", "unpause", "remove")
 )
 async def container_action(host: str, container_id: str, action: str) -> str:
     """Start / stop / restart / pause / unpause / remove a container."""
-    from .api import execute_container_action
+    from .routes.containers import execute_container_action
     from .models import ActionRequest, ContainerAction
 
     verb = (action or "").strip().lower()
@@ -1595,7 +1595,7 @@ async def container_action(host: str, container_id: str, action: str) -> str:
     "A requested move is asynchronous. Check get_service_tasks for convergence."
 ))
 async def place_service_on_node(service_name: str, target_node: str) -> str:
-    from .api import collector
+    from .app_state import collector
     from .pipeline_runner import _get_swarm_manager_host
     from .swarm_placement import place_service
 
@@ -1621,7 +1621,7 @@ async def place_service_on_node(service_name: str, target_node: str) -> str:
 )
 async def update_service_image(service_name: str, tag: str, host: Optional[str] = None) -> str:
     """Update the image tag of one Swarm service."""
-    from .api import update_service_image as _api_update_service_image
+    from .routes.containers import update_service_image as _api_update_service_image
 
     try:
         data = await _api_update_service_image(service_name=service_name, tag=tag, host=host)
@@ -1640,7 +1640,7 @@ async def update_service_image(service_name: str, tag: str, host: Optional[str] 
 )
 async def remove_service(service_name: str, host: Optional[str] = None) -> str:
     """Remove a Swarm service."""
-    from .api import remove_service as _api_remove_service
+    from .routes.containers import remove_service as _api_remove_service
 
     try:
         data = await _api_remove_service(service_name=service_name, host=host)
@@ -1663,7 +1663,7 @@ async def remove_service(service_name: str, host: Optional[str] = None) -> str:
 )
 async def remove_stack(stack_name: str, host: Optional[str] = None) -> str:
     """Remove a deployed stack from the Swarm."""
-    from .api import remove_stack as _api_remove_stack
+    from .routes.containers import remove_stack as _api_remove_stack
 
     try:
         data = await _api_remove_stack(stack_name=stack_name, host=host)
@@ -1680,7 +1680,7 @@ async def remove_stack(stack_name: str, host: Optional[str] = None) -> str:
 # ---------------------------------------------------------------------------
 def _get_deployer_and_host():
     """Get a StackDeployer instance and the target host name."""
-    from .api import collector, settings
+    from .app_state import collector, settings
     from .github_service import StackDeployer
 
     if not collector.clients:
@@ -1703,7 +1703,7 @@ def _get_deployer_and_host():
 
 async def _get_build_deployer(repo_name: str):
     """Deployer and host label for a build or test (see build_hosts.py)."""
-    from .api import settings
+    from .app_state import settings
     from .build_hosts import pick_build_deployer
 
     deployer, host_name = _get_deployer_and_host()

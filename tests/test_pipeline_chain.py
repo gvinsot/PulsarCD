@@ -1,4 +1,4 @@
-"""Tests for the build -> test -> (qa) -> deploy pipeline in backend/api.py.
+"""Tests for the build -> test -> (qa) -> deploy pipeline in backend/pipeline_runner.py.
 
 The deployer, GitHub service and LLM agent are replaced by in-memory doubles;
 the pipeline state is the real PipelineStateManager on a temporary directory,
@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-import backend.api as api
+from backend import app_state, background_actions, pipeline_runner
 from backend.pipeline_state import PipelineStateManager
 
 SSH = "git@github.com:owner/app.git"
@@ -87,25 +87,25 @@ class FakeDeployer:
 def env(monkeypatch, tmp_path):
     """Isolated pipeline module state; returns a namespace to configure."""
     mgr = PipelineStateManager(data_dir=str(tmp_path))
-    monkeypatch.setattr(api, "pipeline_state", mgr)
-    monkeypatch.setattr(api, "_auto_build_state", {})
-    monkeypatch.setattr(api, "_background_actions", {})
-    monkeypatch.setattr(api, "_buildable_cache", {})
+    monkeypatch.setattr(app_state, "pipeline_state", mgr)
+    monkeypatch.setattr(app_state, "_auto_build_state", {})
+    monkeypatch.setattr(app_state, "_background_actions", {})
+    monkeypatch.setattr(app_state, "_buildable_cache", {})
 
     llm = MagicMock()
     llm.evaluate_gate = AsyncMock(return_value=(True, "looks good"))
     llm.handle_failure = AsyncMock()
-    monkeypatch.setattr(api, "llm_agent", llm)
+    monkeypatch.setattr(app_state, "llm_agent", llm)
 
     ns = types.SimpleNamespace(state=mgr, llm=llm, deployer=FakeDeployer(), tmp_path=tmp_path)
-    monkeypatch.setattr(api, "_get_deployer_and_host", lambda: (ns.deployer, "manager-1"))
+    monkeypatch.setattr(pipeline_runner, "_get_deployer_and_host", lambda: (ns.deployer, "manager-1"))
     return ns
 
 
 async def _run(repo="app", version="1.0.5", tag="v1.0.5", ssh_url=SSH):
     """Trigger a pipeline and wait for its background task to finish."""
     before = asyncio.all_tasks()
-    started = await api._trigger_pipeline(repo, ssh_url, version=version, tag=tag)
+    started = await pipeline_runner._trigger_pipeline(repo, ssh_url, version=version, tag=tag)
     pending = asyncio.all_tasks() - before
     if pending:
         await asyncio.wait_for(asyncio.gather(*pending), timeout=30)
@@ -117,7 +117,7 @@ def _legacy(env, repo="app"):
 
 
 def _actions_by_type():
-    return {a.action_type: a for a in api._background_actions.values()}
+    return {a.action_type: a for a in app_state._background_actions.values()}
 
 
 # ---------------------------------------------------------------------------
@@ -133,21 +133,21 @@ class TestHelpers:
         (["Version: 2.0.0", "Version: 3.0.0"], "2.0.0"),
     ])
     def test_extract_version_from_output(self, lines, expected):
-        assert api._extract_version_from_output(lines) == expected
+        assert pipeline_runner._extract_version_from_output(lines) == expected
 
     def test_build_lock_is_exclusive(self, env):
-        assert api._acquire_build_lock("app") is True
-        assert api._acquire_build_lock("app") is False
-        api._release_build_lock("app")
-        assert api._acquire_build_lock("app") is True
+        assert pipeline_runner._acquire_build_lock("app") is True
+        assert pipeline_runner._acquire_build_lock("app") is False
+        pipeline_runner._release_build_lock("app")
+        assert pipeline_runner._acquire_build_lock("app") is True
 
     def test_build_lock_does_not_invent_poller_fields(self, env):
-        api._acquire_build_lock("app")
-        assert api._auto_build_state["app"] == {"building": True}
+        pipeline_runner._acquire_build_lock("app")
+        assert app_state._auto_build_state["app"] == {"building": True}
 
     def test_release_unknown_repo_is_a_noop(self, env):
-        api._release_build_lock("ghost")
-        assert "ghost" not in api._auto_build_state
+        pipeline_runner._release_build_lock("ghost")
+        assert "ghost" not in app_state._auto_build_state
 
 
 # ---------------------------------------------------------------------------
@@ -183,10 +183,10 @@ class TestSuccessPath:
         # Logs survive a restart, the lock is free again, nobody was paged
         reloaded = PipelineStateManager(data_dir=str(env.tmp_path))
         assert reloaded.get("app").stages["build"].last_log[-1].startswith("Version: 1.0.5")
-        assert api._auto_build_state["app"]["building"] is False
+        assert app_state._auto_build_state["app"]["building"] is False
         env.llm.handle_failure.assert_not_awaited()
         env.llm.evaluate_gate.assert_not_awaited()
-        assert api._buildable_cache["app"] is True
+        assert app_state._buildable_cache["app"] is True
 
     async def test_successful_deploy_log_survives_restart(self, env, client, auth_headers):
         """/actions/{id}/logs falls back to the persisted log after a restart."""
@@ -195,7 +195,7 @@ class TestSuccessPath:
         reloaded = PipelineStateManager(data_dir=str(env.tmp_path))
         assert reloaded.get("app").stages["deploy"].last_log == ["deploy done"]
 
-        api._background_actions.clear()  # what a restart does to live actions
+        app_state._background_actions.clear()  # what a restart does to live actions
         resp = client.get(f"/api/stacks/actions/{deploy_id}/logs", headers=auth_headers)
         assert resp.status_code == 200, resp.text
         assert resp.json()["lines"] == ["deploy done"]
@@ -219,7 +219,7 @@ class TestSuccessPath:
         assert legacy["skip_build"] is True
         assert legacy["status"] == "success"
         assert legacy["build_action_id"] is None
-        assert api._buildable_cache["app"] is False
+        assert app_state._buildable_cache["app"] is False
 
     async def test_previous_gates_are_cleared(self, env):
         env.state.get_or_create("app")
@@ -245,10 +245,10 @@ class TestFailures:
         def _no_host():
             raise RuntimeError("No host clients available")
 
-        monkeypatch.setattr(api, "_get_deployer_and_host", _no_host)
+        monkeypatch.setattr(pipeline_runner, "_get_deployer_and_host", _no_host)
         assert await _run() is False
         assert (_legacy(env)["stage"], _legacy(env)["status"]) == ("build", "failed")
-        assert api._auto_build_state["app"]["building"] is False
+        assert app_state._auto_build_state["app"]["building"] is False
 
     async def test_build_failure_stops_the_chain(self, env):
         env.deployer.build_ok = False
@@ -260,7 +260,7 @@ class TestFailures:
         assert _actions_by_type()["build"].status == "failed"
         env.llm.handle_failure.assert_awaited_once()
         assert env.llm.handle_failure.await_args.args[:3] == ("build", "app", "1.0.5")
-        assert api._auto_build_state["app"]["building"] is False
+        assert app_state._auto_build_state["app"]["building"] is False
         assert env.state.get("app").stages["build"].last_log[-1].startswith("Version")
 
     async def test_test_failure_stops_before_deploy(self, env):
@@ -297,7 +297,7 @@ class TestFailures:
         await _run()
         legacy = _legacy(env)
         assert (legacy["stage"], legacy["status"]) == ("test", "failed")
-        assert api._auto_build_state["app"]["building"] is False
+        assert app_state._auto_build_state["app"]["building"] is False
 
     async def test_failure_notification_errors_do_not_break_the_pipeline(self, env):
         env.deployer.deploy_ok = False
@@ -305,7 +305,7 @@ class TestFailures:
         await _run()
         assert _legacy(env)["status"] == "failed"
         env.llm._report_system_error.assert_called_once()
-        assert api._auto_build_state["app"]["building"] is False
+        assert app_state._auto_build_state["app"]["building"] is False
 
     async def test_clone_error_before_build_check_is_tolerated(self, env):
         env.deployer._ensure_repo_cloned = AsyncMock(side_effect=OSError("ssh down"))
@@ -327,14 +327,14 @@ class TestDeduplication:
         release = asyncio.Event()
         env.deployer.hold_build = release
         before = asyncio.all_tasks()
-        assert await api._trigger_pipeline("app", SSH, version="1.0.5", tag="v1.0.5") is True
+        assert await pipeline_runner._trigger_pipeline("app", SSH, version="1.0.5", tag="v1.0.5") is True
         await asyncio.sleep(0)  # let the build start and block
         assert _legacy(env)["status"] == "running"
 
-        assert await api._trigger_pipeline("app", SSH, version="1.0.6", tag="v1.0.6") is False
+        assert await pipeline_runner._trigger_pipeline("app", SSH, version="1.0.6", tag="v1.0.6") is False
         # Another repository is independent
-        assert api._acquire_build_lock("other") is True
-        api._release_build_lock("other")
+        assert pipeline_runner._acquire_build_lock("other") is True
+        pipeline_runner._release_build_lock("other")
 
         release.set()
         await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - before)), timeout=30)
@@ -352,7 +352,7 @@ class TestDeduplication:
     async def test_lock_is_released_after_gate_stop(self, env):
         env.state.set_transition_config("app", "build_to_test", {"mode": "manual"})
         await _run()
-        assert api._auto_build_state["app"]["building"] is False
+        assert app_state._auto_build_state["app"]["building"] is False
         assert await _run() is True
 
 
@@ -395,7 +395,7 @@ class TestBuildToTestGate:
         assert gate.approved is True
 
     async def test_agent_mode_without_llm_rejects(self, env, monkeypatch):
-        monkeypatch.setattr(api, "llm_agent", None)
+        monkeypatch.setattr(app_state, "llm_agent", None)
         env.state.set_transition_config("app", "build_to_test", {"mode": "agent"})
         await _run()
         assert env.deployer.stages() == ["build"]
@@ -438,7 +438,7 @@ class TestTestToDeployGate:
         assert _legacy(env)["status"] == "gate_rejected"
 
     async def test_agent_mode_without_llm_rejects(self, env, monkeypatch):
-        monkeypatch.setattr(api, "llm_agent", None)
+        monkeypatch.setattr(app_state, "llm_agent", None)
         env.state.set_transition_config("app", "test_to_deploy", {"mode": "agent"})
         await _run()
         assert env.deployer.stages() == ["build", "test"]
@@ -515,7 +515,7 @@ class TestQaStage:
         assert _legacy(env)["status"] == "success"
 
     async def test_agent_mode_without_llm_stops_after_qa(self, env, monkeypatch):
-        monkeypatch.setattr(api, "llm_agent", None)
+        monkeypatch.setattr(app_state, "llm_agent", None)
         self._enable_qa(env, qd_mode="agent")
         await _run()
         assert env.deployer.stages() == ["build", "test", "qa"]
@@ -538,14 +538,14 @@ def gh_mock(monkeypatch):
     m.is_configured = MagicMock(return_value=True)
     m.get_next_version = AsyncMock(return_value="1.0.8")
     m.create_tag = AsyncMock(return_value={"success": True})
-    monkeypatch.setattr(api, "github_service", m)
+    monkeypatch.setattr(app_state, "github_service", m)
     return m
 
 
 @pytest.fixture
 def trigger_mock(monkeypatch):
     m = AsyncMock(return_value=True)
-    monkeypatch.setattr(api, "_trigger_pipeline", m)
+    monkeypatch.setattr(pipeline_runner, "_trigger_pipeline", m)
     return m
 
 
@@ -750,14 +750,14 @@ class World:
 def poller(env, monkeypatch):
     """Run auto_build_poller for a fixed number of polls.
 
-    ``asyncio`` is swapped, in backend.api only, for a proxy whose sleep()
+    ``asyncio`` is swapped, in backend.pipeline_runner only, for a proxy whose sleep()
     returns at once and calls ``between(poll_index)`` after each poll.
     """
     world = World()
     gh = world.service()
-    monkeypatch.setattr(api, "github_service", gh)
+    monkeypatch.setattr(app_state, "github_service", gh)
     trigger = AsyncMock(return_value=True)
-    monkeypatch.setattr(api, "_trigger_pipeline", trigger)
+    monkeypatch.setattr(pipeline_runner, "_trigger_pipeline", trigger)
     real_sleep = asyncio.sleep
 
     async def run(polls, between=None):
@@ -776,12 +776,12 @@ def poller(env, monkeypatch):
 
         proxy = types.SimpleNamespace(**{n: getattr(asyncio, n) for n in dir(asyncio) if not n.startswith("__")})
         proxy.sleep = fake_sleep
-        monkeypatch.setattr(api, "asyncio", proxy)
+        monkeypatch.setattr(pipeline_runner, "asyncio", proxy)
         try:
             with pytest.raises(_StopPoller):
-                await api.auto_build_poller()
+                await pipeline_runner.auto_build_poller()
         finally:
-            monkeypatch.setattr(api, "asyncio", asyncio)
+            monkeypatch.setattr(pipeline_runner, "asyncio", asyncio)
 
     return types.SimpleNamespace(run=run, world=world, gh=gh, trigger=trigger, env=env)
 
@@ -791,7 +791,7 @@ class TestAutoBuildPoller:
         poller.world.untagged = 3
         await poller.run(polls=1)
         poller.trigger.assert_not_awaited()
-        assert api._auto_build_state["app"] == {"last_sha": "sha0", "building": False, "untagged_commits": 3}
+        assert app_state._auto_build_state["app"] == {"last_sha": "sha0", "building": False, "untagged_commits": 3}
 
     async def test_new_untagged_commit_is_tagged_then_built(self, poller):
         w = poller.world
@@ -802,7 +802,7 @@ class TestAutoBuildPoller:
         await poller.run(polls=2, between=push)
         poller.gh.create_tag.assert_awaited_once_with("owner", "app", "v1.0.6", "sha1")
         poller.trigger.assert_awaited_once_with("app", SSH, version="1.0.6", tag="v1.0.6")
-        assert api._auto_build_state["app"]["last_sha"] == "sha1"
+        assert app_state._auto_build_state["app"]["last_sha"] == "sha1"
 
     async def test_new_tagged_commit_builds_latest_tag(self, poller):
         w = poller.world
@@ -844,7 +844,7 @@ class TestAutoBuildPoller:
 
         await poller.run(polls=3, between=push)
         poller.trigger.assert_not_awaited()
-        assert api._auto_build_state["app"]["last_sha"] == "sha1"
+        assert app_state._auto_build_state["app"]["last_sha"] == "sha1"
 
     async def test_unchanged_pushed_at_skips_per_repo_calls(self, poller):
         await poller.run(polls=4)
@@ -853,11 +853,11 @@ class TestAutoBuildPoller:
 
     async def test_manual_trigger_lock_counts_as_first_observation(self, poller):
         """A manual build before the first poll must not look like a new commit."""
-        api._acquire_build_lock("app")
-        api._release_build_lock("app")
+        pipeline_runner._acquire_build_lock("app")
+        pipeline_runner._release_build_lock("app")
         await poller.run(polls=1)
         poller.trigger.assert_not_awaited()
-        assert api._auto_build_state["app"]["last_sha"] == "sha0"
+        assert app_state._auto_build_state["app"]["last_sha"] == "sha0"
 
     async def test_commit_pushed_during_a_build_is_built_afterwards(self, poller):
         """The poller must come back to a commit it had to skip while building."""
@@ -865,10 +865,10 @@ class TestAutoBuildPoller:
 
         def step(i):
             if i == 0:   # a build is running when the next commit lands
-                api._auto_build_state["app"]["building"] = True
+                app_state._auto_build_state["app"]["building"] = True
                 w.pushed_at, w.sha = "t1", "sha1"
             elif i == 1:  # build finished; no further push happens
-                api._auto_build_state["app"]["building"] = False
+                app_state._auto_build_state["app"]["building"] = False
 
         await poller.run(polls=3, between=step)
         poller.trigger.assert_awaited_once_with("app", SSH, version="1.0.5", tag="v1.0.5")
@@ -941,8 +941,8 @@ class TestCancelAction:
     ])
     def test_cancel_marks_the_matching_stage_failed(self, client, auth_headers, env,
                                                     action_type, stage, id_key):
-        action = api.BackgroundAction("act12345", action_type, "app")
-        api._background_actions[action.id] = action
+        action = background_actions.BackgroundAction("act12345", action_type, "app")
+        app_state._background_actions[action.id] = action
         env.state.set_pipeline("app", stage, "running", "1.0.0")
 
         resp = client.post(f"/api/stacks/actions/{action.id}/cancel", headers=auth_headers)
@@ -957,11 +957,11 @@ class TestCancelAction:
 
     async def test_cancelled_standalone_test_is_not_reported_as_an_incident(self, env, monkeypatch):
         from backend.routes import actions
-        monkeypatch.setattr(api, "github_service", MagicMock(is_configured=MagicMock(return_value=True)))
+        monkeypatch.setattr(app_state, "github_service", MagicMock(is_configured=MagicMock(return_value=True)))
         env.deployer.cancel_test = True
         env.deployer.test_ok = False
         resp = await actions.test_stack(repo_name="app", ssh_url="", branch=None, tag=None, commit=None)
-        action = api._background_actions[resp["action_id"]]
+        action = app_state._background_actions[resp["action_id"]]
         await asyncio.wait_for(action.task, timeout=30)
 
         assert action.status == "cancelled"
@@ -971,13 +971,13 @@ class TestCancelAction:
     async def test_cancelled_mcp_test_is_not_reported_as_an_incident(self, env, monkeypatch):
         import json
         from backend import mcp_server
-        monkeypatch.setattr(api, "github_service", MagicMock(is_configured=MagicMock(return_value=True)))
+        monkeypatch.setattr(app_state, "github_service", MagicMock(is_configured=MagicMock(return_value=True)))
         monkeypatch.setattr(mcp_server, "_resolve_repo", AsyncMock(return_value=("owner", "git@x:owner/app.git")))
         monkeypatch.setattr(mcp_server, "_get_deployer_and_host", lambda: (env.deployer, "manager-1"))
         env.deployer.cancel_test = True
         env.deployer.test_ok = False
         resp = json.loads(await mcp_server.test_stack(repo_name="app"))
-        action = api._background_actions[resp["action_id"]]
+        action = app_state._background_actions[resp["action_id"]]
         await asyncio.wait_for(action.task, timeout=30)
 
         assert action.status == "cancelled"
@@ -985,9 +985,9 @@ class TestCancelAction:
         env.llm.handle_failure.assert_not_awaited()
 
     def test_cancel_finished_action_is_refused(self, client, auth_headers, env):
-        action = api.BackgroundAction("done1234", "build", "app")
+        action = background_actions.BackgroundAction("done1234", "build", "app")
         action.status = "completed"
-        api._background_actions[action.id] = action
+        app_state._background_actions[action.id] = action
         resp = client.post(f"/api/stacks/actions/{action.id}/cancel", headers=auth_headers)
         assert resp.json()["success"] is False
         assert env.state.get("app") is None

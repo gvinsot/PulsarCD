@@ -3,8 +3,8 @@
 /api/agent/* and /api/agents.  The three routes agents call authenticate
 with an agent key (_AGENT_KEY_ROUTES); the others take a session JWT.
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 from typing import Any, Optional
@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ValidationError
 
 from ..actions_queue import ActionType
-from .. import api
+from .. import app_state
 
 logger = structlog.get_logger()
 
@@ -31,7 +31,7 @@ async def get_agent_actions(agent_id: str = Query(..., description="Agent identi
     Agents poll this endpoint to receive actions to execute.
     Actions are marked as in_progress when returned.
     """
-    actions = await api.actions_queue.get_pending_actions(agent_id)
+    actions = await app_state.actions_queue.get_pending_actions(agent_id)
     return {
         "agent_id": agent_id,
         "actions": [action.model_dump() for action in actions],
@@ -72,7 +72,7 @@ async def post_agent_result(request: Request):
     agent_id, action_id = result.agent_id, result.action_id
     success, output = result.success, result.output
 
-    action = await api.actions_queue.complete_action(action_id, success, output,
+    action = await app_state.actions_queue.complete_action(action_id, success, output,
                                                  agent_id=agent_id)
     if not action:
         raise HTTPException(status_code=404, detail="Action not found")
@@ -106,8 +106,8 @@ async def post_agent_system_error(request: Request):
     category = body.get("category", "host_agent")
     error_type = body.get("error_type", "Unknown")
     error = body.get("error", "")
-    if api.llm_agent:
-        api.llm_agent._report_system_error(
+    if app_state.llm_agent:
+        app_state.llm_agent._report_system_error(
             category, error_type, error,
             agent_id=agent_id)
     logger.warning("Host agent system error reported",
@@ -119,10 +119,10 @@ async def post_agent_system_error(request: Request):
 @router.get("/api/agents")
 async def get_agents():
     """Get list of known agents and their status."""
-    agents = await api.actions_queue.get_agents()
+    agents = await app_state.actions_queue.get_agents()
     result = []
     for agent in agents:
-        is_online = await api.actions_queue.is_agent_online(agent.agent_id)
+        is_online = await app_state.actions_queue.is_agent_online(agent.agent_id)
         result.append({
             "agent_id": agent.agent_id,
             "last_seen": agent.last_seen.isoformat(),
@@ -189,7 +189,7 @@ async def create_agent_action(
         payload = {"container_id": container_id}
 
     # Create the action
-    action_obj = await api.actions_queue.create_action(agent_id, action_type_enum, payload)
+    action_obj = await app_state.actions_queue.create_action(agent_id, action_type_enum, payload)
 
     if not wait:
         return {
@@ -199,7 +199,7 @@ async def create_agent_action(
         }
 
     # Wait for action to complete
-    completed_action = await api.actions_queue.wait_for_action(action_obj.id, timeout=timeout)
+    completed_action = await app_state.actions_queue.wait_for_action(action_obj.id, timeout=timeout)
 
     if not completed_action:
         return {

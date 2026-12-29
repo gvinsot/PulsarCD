@@ -11,11 +11,11 @@ from backend.tag_cleanup import TagCleaner
 
 def test_mcp_import_error_survives_the_except_block():
     """The lifespan hook logs this name; an "except ... as" name is unbound."""
-    import backend.api as api_module
+    from backend import mcp_mount
 
-    assert isinstance(api_module._mcp_import_error, str)
-    if api_module._mcp_available:
-        assert api_module._mcp_import_error == ""
+    assert isinstance(mcp_mount.import_error, str)
+    if mcp_mount.available:
+        assert mcp_mount.import_error == ""
 
 
 def test_registry_cleanup_resolves_the_stack_name():

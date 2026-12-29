@@ -1,10 +1,7 @@
 """Usage analytics endpoint (/api/usage/overview).
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
-
-Tests patch _get_router_stacks on backend.api, so it is called through it as
-well.
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 import time
@@ -14,7 +11,7 @@ import structlog
 from fastapi import APIRouter, Query
 
 from ..pipeline_runner import _get_swarm_manager_host
-from .. import api
+from .. import app_state
 
 logger = structlog.get_logger()
 
@@ -40,7 +37,7 @@ async def _get_router_stacks() -> Dict[str, str]:
         return _router_stacks_cache
 
     manager_host = _get_swarm_manager_host()
-    client = api.collector.clients.get(manager_host) if (api.collector and manager_host) else None
+    client = app_state.collector.clients.get(manager_host) if (app_state.collector and manager_host) else None
     if client is None or not hasattr(client, "get_traefik_routers"):
         return _router_stacks_cache
 
@@ -65,6 +62,6 @@ async def get_usage_overview(
     stack: Optional[str] = Query(default=None),
 ):
     """Endpoint and per-stack traffic statistics, from the Traefik access logs."""
-    return await api.logstore.get_usage_overview(
+    return await app_state.logstore.get_usage_overview(
         minutes=minutes, include_internal=include_internal,
-        stack=stack or None, router_stacks=await api._get_router_stacks())
+        stack=stack or None, router_stacks=await _get_router_stacks())

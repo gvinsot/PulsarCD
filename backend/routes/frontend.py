@@ -12,7 +12,7 @@ from typing import Dict
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 
-from .. import api
+from .. import app_state
 from ..security_headers import _csp_directives
 
 router = APIRouter()
@@ -80,7 +80,7 @@ _FEATURE_BLOCK_RE = re.compile(
 
 def _enabled_features() -> Dict[str, bool]:
     """Optional frontend features and whether the settings enable them."""
-    previews = getattr(api.settings, "previews", None)
+    previews = getattr(app_state.settings, "previews", None)
     return {"previews": bool(getattr(previews, "enabled", False))}
 
 

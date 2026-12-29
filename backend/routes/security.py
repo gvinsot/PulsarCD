@@ -3,10 +3,8 @@
 GET /api/security/waf/traefik-config is what the edge Traefik polls; the auth
 middleware authenticates it with the edge key (_EDGE_KEY_ROUTES).
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
-
-Tests patch _client_address on backend.api, so it is read through it as well.
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 from datetime import datetime, timezone
@@ -19,13 +17,14 @@ from shared.access_log import (
     normalize_ip,
 )
 
+from ..auth_middleware import _client_address
 from ..geoip import geoip
 from ..ip_blocklist import (
     covers as ip_blocklist_covers,
     validate_target as ip_blocklist_validate,
 )
 from ..security_analytics import resolve_window
-from .. import api
+from .. import app_state
 
 router = APIRouter()
 
@@ -57,15 +56,15 @@ async def get_security_overview(
     end: Optional[str] = _RANGE_END,
 ):
     """Suspicious client IPs, hot endpoints and attack categories, from the Traefik access logs."""
-    overview = await api.logstore.get_security_overview(
+    overview = await app_state.logstore.get_security_overview(
         minutes=minutes, include_internal=include_internal, **_range(minutes, start, end))
     # Which of those clients the edge is already refusing.  Resolved here
     # rather than in the browser because an address can be blocked through a
     # CIDR range that covers it, and the view has to say so instead of
     # offering to block it again.
-    if api.ip_blocklist:
+    if app_state.ip_blocklist:
         for entry in overview.get("ips", []):
-            entry["blocked"] = api.ip_blocklist.blocked_entry(entry.get("ip", ""))
+            entry["blocked"] = app_state.ip_blocklist.blocked_entry(entry.get("ip", ""))
     # One map per answer rather than a field on each row: the same address
     # shows up among the clients, the endpoints and the attacks.
     ips = [entry.get("ip") for entry in overview.get("ips", [])]
@@ -93,8 +92,8 @@ async def get_security_ip_events(
         "ip": normalized,
         "internal": is_internal_ip(normalized),
         "locations": geoip.locate_all([normalized]),
-        "blocked": api.ip_blocklist.blocked_entry(normalized) if api.ip_blocklist else None,
-        "events": await api.logstore.get_security_ip_events(normalized, minutes=minutes, **window),
+        "blocked": app_state.ip_blocklist.blocked_entry(normalized) if app_state.ip_blocklist else None,
+        "events": await app_state.logstore.get_security_ip_events(normalized, minutes=minutes, **window),
     }
 
 
@@ -121,7 +120,7 @@ async def get_security_requests(
     filters = {"ip": ip, "host": host, "path": path, "uri": uri, "rule": rule, "text": q,
                "status": status, "category": category}
     try:
-        result = await api.logstore.get_security_requests(
+        result = await app_state.logstore.get_security_requests(
             {k: v for k, v in filters.items() if v}, minutes=minutes,
             include_internal=include_internal, **_range(minutes, start, end))
     except ValueError as e:
@@ -141,14 +140,14 @@ async def get_security_requests(
 @router.get("/api/security/blocklist")
 async def get_security_blocklist():
     """Addresses currently refused at the edge."""
-    entries = api.ip_blocklist.list_entries() if api.ip_blocklist else []
+    entries = app_state.ip_blocklist.list_entries() if app_state.ip_blocklist else []
     return {
         "entries": entries,
         "locations": geoip.locate_all(entry["ip"] for entry in entries),
         # False means blocking is inert: the edge has no key to poll with, so
         # an entry added here would never be enforced.  The view says so
         # rather than letting an operator believe an attacker is gone.
-        "edge_configured": bool(api.settings and api.settings.auth.edge_key),
+        "edge_configured": bool(app_state.settings and app_state.settings.auth.edge_key),
     }
 
 
@@ -172,7 +171,7 @@ async def add_security_block(request: Request):
     # that sets X-Forwarded-For and is trusted to (PULSARCD_TRUST_PROXY_HEADERS);
     # otherwise the caller's address reads as Traefik's own, which is private
     # and can never be a block target anyway.
-    caller = normalize_ip(api._client_address(request))
+    caller = normalize_ip(_client_address(request))
     if caller is not None and ip_blocklist_covers(target, caller):
         raise HTTPException(
             status_code=400,
@@ -182,7 +181,7 @@ async def add_security_block(request: Request):
         )
 
     try:
-        return await api.ip_blocklist.add(
+        return await app_state.ip_blocklist.add(
             target, reason=reason, blocked_by=getattr(request.state, "user", ""))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -196,7 +195,7 @@ async def remove_security_block(
 ):
     """Stop refusing a client address at the edge (admin only)."""
     try:
-        return await api.ip_blocklist.remove(ip)
+        return await app_state.ip_blocklist.remove(ip)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -210,4 +209,4 @@ async def get_security_traefik_config():
     complete configuration -- an empty blocklist yields an empty one, which is
     how an unblock reaches the edge.
     """
-    return api.ip_blocklist.traefik_config() if api.ip_blocklist else {}
+    return app_state.ip_blocklist.traefik_config() if app_state.ip_blocklist else {}

@@ -421,11 +421,11 @@ async def test_an_administrator_already_banned_is_released(tmp_path, store, cloc
 
 
 def test_only_administrator_sessions_are_recorded(client, monkeypatch, operators):
-    import backend.api as api_module
+    from backend import app_state
     from backend.auth import create_token
 
     def headers(role, ip):
-        token = create_token("sec-tester", api_module.settings.auth.jwt_secret, 1, role=role)
+        token = create_token("sec-tester", app_state.settings.auth.jwt_secret, 1, role=role)
         return {"Authorization": f"Bearer {token}", "X-Forwarded-For": ip}
 
     monkeypatch.setenv("PULSARCD_TRUST_PROXY_HEADERS", "true")

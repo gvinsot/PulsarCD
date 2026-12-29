@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-import backend.api as api
+from backend import app_state, pipeline_runner
 import backend.routes.stacks as stacks
 
 
@@ -38,10 +38,10 @@ def github(monkeypatch):
         {"owner": "owner", "name": "lib", "ssh_url": "git@github.com:owner/lib.git"},
     ])
     gh.get_latest_tag = AsyncMock(return_value="v1.0.3")
-    monkeypatch.setattr(api, "github_service", gh)
-    monkeypatch.setattr(api, "settings", types.SimpleNamespace(github=None))
-    monkeypatch.setattr(api, "_buildable_cache", {})
-    monkeypatch.setattr(api, "_get_deployer_and_host", lambda: (FakeDeployer(), "manager-1"))
+    monkeypatch.setattr(app_state, "github_service", gh)
+    monkeypatch.setattr(app_state, "settings", types.SimpleNamespace(github=None))
+    monkeypatch.setattr(app_state, "_buildable_cache", {})
+    monkeypatch.setattr(pipeline_runner, "_get_deployer_and_host", lambda: (FakeDeployer(), "manager-1"))
     monkeypatch.setattr(stacks, "StackDeployer", FakeDeployer)
     monkeypatch.setattr(stacks, "_deployed_tags_cache", None)
     monkeypatch.setattr(stacks, "_deployed_tags_cache_time", None)
@@ -59,7 +59,7 @@ def test_buildable_result_is_not_the_cache(github, refresh):
     again = asyncio.run(stacks.get_stacks_buildable(refresh=refresh))
     again.clear()
 
-    assert api._buildable_cache == {"app": True, "lib": False}
+    assert app_state._buildable_cache == {"app": True, "lib": False}
     assert asyncio.run(stacks.get_stacks_buildable(refresh=False)) == {"app": True, "lib": False}
 
 

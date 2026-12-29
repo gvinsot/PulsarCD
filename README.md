@@ -346,7 +346,11 @@ offline.
 pulsarcd/
 ├── backend/
 │   ├── __init__.py
-│   ├── api.py              # FastAPI app: lifespan, shared state, middleware and router registration
+│   ├── api.py              # FastAPI app assembly: middleware, routers and mounts
+│   ├── app_state.py        # Shared state: service instances, registries and caches
+│   ├── lifespan.py         # Startup and shutdown of the services in app_state
+│   ├── error_handling.py   # Handler of uncaught exceptions
+│   ├── mcp_mount.py        # Optional MCP servers: import, mounts, sessions
 │   ├── routes/             # REST endpoints, one APIRouter module per domain
 │   ├── auth_middleware.py  # /api/ authentication and role policy
 │   ├── security_headers.py # CSP / HSTS response headers

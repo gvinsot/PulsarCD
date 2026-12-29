@@ -1,7 +1,7 @@
 """Interactive terminal WebSocket (/api/terminal/ws) on the swarm manager.
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 import asyncio
@@ -15,7 +15,7 @@ from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from ..auth import decode_token
 from ..auth_middleware import _token_is_revoked
 from ..config import find_swarm_manager
-from .. import api
+from .. import app_state
 
 logger = structlog.get_logger()
 
@@ -32,7 +32,7 @@ def _find_swarm_manager_config():
     whichever one happens to be listed first. The fallback is kept only where
     it cannot pick the wrong machine: a single-host setup that never flags it.
     """
-    return find_swarm_manager(api.settings.hosts, fallback_to_only_host=True)
+    return find_swarm_manager(app_state.settings.hosts, fallback_to_only_host=True)
 
 
 @router.websocket("/api/terminal/ws")
@@ -48,7 +48,7 @@ async def terminal_websocket(
         if not token:
             await websocket.close(code=4001, reason="Missing token")
             return
-        payload = decode_token(token, api.settings.auth.jwt_secret)
+        payload = decode_token(token, app_state.settings.auth.jwt_secret)
         if _token_is_revoked(payload):
             logger.warning("Terminal WebSocket rejected: revoked token",
                            user=payload.get("sub", ""))
@@ -66,7 +66,7 @@ async def terminal_websocket(
 
     manager_config = _find_swarm_manager_config()
     if not manager_config:
-        if api.settings.hosts:
+        if app_state.settings.hosts:
             message = "Error: No swarm manager host configured (set swarm_manager on one host)."
         else:
             message = "Error: No host configured."
@@ -196,8 +196,8 @@ async def _handle_local_terminal(websocket, cols, rows, session_id):
     winsize = struct.pack("HHHH", rows, cols, 0, 0)
     fcntl.ioctl(master_fd, termios.TIOCSWINSZ, winsize)
 
-    if api.settings.run_user:
-        shell_cmd = ["/bin/su", "-", api.settings.run_user]
+    if app_state.settings.run_user:
+        shell_cmd = ["/bin/su", "-", app_state.settings.run_user]
     else:
         shell_cmd = ["/bin/bash", "--login"]
 

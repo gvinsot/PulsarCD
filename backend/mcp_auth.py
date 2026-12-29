@@ -29,6 +29,9 @@ import structlog
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from . import app_state
+from .auth_middleware import _token_is_revoked
+
 logger = structlog.get_logger()
 
 
@@ -93,9 +96,7 @@ class MCPAuthMiddleware:
             await response(scope, receive, send)
             return
 
-        # Lazy import to get current settings (from api.py, initialized in lifespan)
-        from . import api as _api
-        settings = _api.settings
+        settings = app_state.settings  # set by the lifespan hook
 
         # Check 1: dedicated MCP API key (constant-time comparison, service credential)
         api_key = (settings.mcp.api_key or "").strip()
@@ -128,7 +129,7 @@ class MCPAuthMiddleware:
         # Same revocation gate as auth_middleware: a password change, a role
         # change or an account deletion bumps the account epoch, and /ai is
         # exempt from the HTTP middleware that would otherwise enforce it.
-        if _api._token_is_revoked(payload):
+        if _token_is_revoked(payload):
             logger.warning(
                 "MCP auth denied: revoked token",
                 path=path,

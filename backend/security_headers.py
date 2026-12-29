@@ -11,6 +11,7 @@ from fastapi import Request
 
 
 
+from . import app_state
 # ============== Security Headers ==============
 
 # Content-Security-Policy sources, kept in sync with frontend/index.html:
@@ -66,7 +67,7 @@ def _connect_src(request: Request) -> str:
     host = request.headers.get("host") or request.url.netloc
     if host and _HOST_HEADER_RE.match(host):
         sources += [f"ws://{host}", f"wss://{host}"]
-    if api.google_verifier is not None and api.google_verifier.enabled:
+    if app_state.google_verifier is not None and app_state.google_verifier.enabled:
         sources.append("https://accounts.google.com/gsi/")
     return "connect-src " + " ".join(sources)
 
@@ -79,7 +80,7 @@ def _csp_directives(request: Request, style_nonce: Optional[str] = None) -> str:
     for the HTML page itself; no other response has markup to style.
     """
     directives = list(_CSP_DIRECTIVES)
-    if api.google_verifier is not None and api.google_verifier.enabled:
+    if app_state.google_verifier is not None and app_state.google_verifier.enabled:
         # Replace the base script-src/style-src with the widened forms and add
         # frame-src, which otherwise falls back to default-src 'self'.
         widened = {d.split(" ", 1)[0]: d for d in _GOOGLE_CSP_DIRECTIVES}
@@ -116,9 +117,3 @@ async def security_headers_middleware(request: Request, call_next):
     if _request_is_https(request):
         headers.setdefault("Strict-Transport-Security", _HSTS_VALUE)
     return response
-
-
-# Imported last: backend.api imports this module while it initializes, and
-# ``api`` is only used at call time above.  This way the module can also be
-# imported first, before backend.api.
-from . import api  # noqa: E402

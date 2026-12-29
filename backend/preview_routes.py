@@ -11,8 +11,7 @@ auth_middleware (every non-GET /api route). Deploys run as a regular
 BackgroundAction, so the existing /api/stacks/actions/{id}/... status, log
 stream and cancel endpoints work for them unchanged.
 
-The route module reaches the API's globals (settings, background actions,
-deployer selection) lazily through ``backend.api`` to avoid an import cycle.
+App state is read from backend.app_state at call time.
 """
 
 import asyncio
@@ -25,6 +24,8 @@ from typing import Optional
 import structlog
 from fastapi import APIRouter, HTTPException, Query
 
+from . import app_state, pipeline_runner
+from .background_actions import BackgroundAction
 from .previews import PREVIEWS_FILE, PreviewError, PreviewManager, PreviewStore
 
 logger = structlog.get_logger()
@@ -34,21 +35,15 @@ router = APIRouter(prefix="/api/previews", tags=["previews"])
 _manager: Optional[PreviewManager] = None
 
 
-def _api():
-    from . import api
-    return api
-
-
 def get_manager() -> PreviewManager:
     """The process-wide PreviewManager, created on first use."""
     global _manager
     if _manager is None:
-        api = _api()
-        settings = api.settings
+        settings = app_state.settings
         store = PreviewStore(os.path.join(settings.data_dir, PREVIEWS_FILE))
         _manager = PreviewManager(
             store, settings.previews,
-            deployer_factory=lambda: api._get_deployer_and_host()[0],
+            deployer_factory=lambda: pipeline_runner._get_deployer_and_host()[0],
         )
     return _manager
 
@@ -116,9 +111,8 @@ async def deploy_preview(
 
     Runs in the background; returns the action id and the preview's names.
     """
-    api = _api()
     manager = _require_enabled()
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
     try:
         names = manager.plan(repo_name, branch)
@@ -130,7 +124,7 @@ async def deploy_preview(
         # Same owner extraction as the build endpoint
         match = re.search(r'[:/]([^/]+)/[^/]+\.git$', ssh_url)
         if match:
-            valid, error = await api.github_service.validate_branch(match.group(1), repo_name, branch)
+            valid, error = await app_state.github_service.validate_branch(match.group(1), repo_name, branch)
             if not valid:
                 raise PreviewError(error, 400)
         await manager.check_can_deploy(repo_name, names)
@@ -144,8 +138,8 @@ async def deploy_preview(
         manager.begin(repo_name, ssh_url, names, ttl_hours, action_id)
     except PreviewError as e:
         raise _http(e)
-    action = api.BackgroundAction(action_id, "preview-deploy", repo_name)
-    api._background_actions[action_id] = action
+    action = BackgroundAction(action_id, "preview-deploy", repo_name)
+    app_state._background_actions[action_id] = action
 
     async def _run():
         try:

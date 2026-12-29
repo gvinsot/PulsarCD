@@ -260,7 +260,7 @@ def test_symlink_refused(tmp_path):
 
 def test_viewer_cannot_access_recovery_metadata(client):
     from backend.auth import create_token
-    from backend.api import settings
+    from backend.app_state import settings
     token = create_token("roletest", settings.auth.jwt_secret, 1, role="viewer")
     headers = {"Authorization": f"Bearer {token}"}
     assert client.get("/api/admin/recovery/status", headers=headers).status_code == 403
@@ -286,7 +286,7 @@ def test_admin_reads_one_backed_up_version(vault, client, auth_headers, monkeypa
 
 def test_admin_history_and_restore(vault, client, auth_headers, monkeypatch, tmp_path):
     from backend import backup_vault
-    from backend.api import settings
+    from backend.app_state import settings
     monkeypatch.setattr(backup_vault, "get_vault", lambda: vault)
     monkeypatch.setattr(recovery, "get_vault", lambda: vault)
     monkeypatch.setattr(settings.github, "repos_path", str(tmp_path))

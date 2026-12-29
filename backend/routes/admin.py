@@ -4,8 +4,8 @@ Allowed Google addresses, configuration, LLM and MCP connection tests, agent
 history, error-detector status and the VictoriaLogs diagnostics.
 auth_middleware restricts every /api/admin/ route to the admin role.
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 from typing import Any, Dict
@@ -15,7 +15,7 @@ import aiohttp
 import structlog
 from fastapi import APIRouter, HTTPException, Request
 
-from .. import api
+from .. import app_state
 
 logger = structlog.get_logger()
 
@@ -36,11 +36,11 @@ router = APIRouter()
 async def admin_list_users():
     """List the Google addresses allowed to sign in (admin only)."""
     return {
-        "users": api.email_allowlist.list_entries() if api.email_allowlist else [],
-        "google_enabled": bool(api.google_verifier and api.google_verifier.enabled),
+        "users": app_state.email_allowlist.list_entries() if app_state.email_allowlist else [],
+        "google_enabled": bool(app_state.google_verifier and app_state.google_verifier.enabled),
         # The break-glass account, so the UI can say it exists rather than
         # leaving an operator wondering where the local login went.
-        "local_admin": api.user_manager.describe() if api.user_manager else None,
+        "local_admin": app_state.user_manager.describe() if app_state.user_manager else None,
     }
 
 
@@ -57,7 +57,7 @@ async def admin_add_user(request: Request):
         raise HTTPException(status_code=400, detail="An email address is required")
 
     try:
-        return await api.email_allowlist.add(email, role)
+        return await app_state.email_allowlist.add(email, role)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -71,7 +71,7 @@ async def admin_update_user(email: str, request: Request):
         raise HTTPException(status_code=400, detail="A role is required")
 
     try:
-        return await api.email_allowlist.set_role(email, role)
+        return await app_state.email_allowlist.set_role(email, role)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -80,7 +80,7 @@ async def admin_update_user(email: str, request: Request):
 async def admin_delete_user(email: str):
     """Revoke an allowed address, cutting its open sessions (admin only)."""
     try:
-        await api.email_allowlist.remove(email)
+        await app_state.email_allowlist.remove(email)
         return {"deleted": True}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -91,8 +91,8 @@ async def admin_delete_user(email: str):
 @router.get("/api/admin/config")
 async def admin_get_config():
     """Get current configuration (admin only)."""
-    if api.settings.pulsar_config:
-        return api.settings.pulsar_config.model_dump()
+    if app_state.settings.pulsar_config:
+        return app_state.settings.pulsar_config.model_dump()
     return {}
 
 
@@ -103,23 +103,23 @@ async def admin_update_config(request: Request):
     body = await request.json()
     try:
         new_config = PulsarConfig(**body)
-        save_config_file(new_config, api.settings.data_dir)
+        save_config_file(new_config, app_state.settings.data_dir)
         # Do NOT apply env overrides here: the user's explicit UI changes
         # take precedence over environment defaults.
-        api.settings.pulsar_config = new_config
+        app_state.settings.pulsar_config = new_config
 
         # Update LLM agent with new config
-        if api.llm_agent:
-            api.llm_agent.invalidate_tools_cache()
-            api.llm_agent._error_handling = new_config.error_handling
-            api.llm_agent._pipeline_gates = new_config.pipeline_gates
-            api.llm_agent._mcp_servers = new_config.mcp_servers
-            api.llm_agent._llm_url = new_config.llm.url.rstrip("/")
-            api.llm_agent._llm_chat_url = api.llm_agent._resolve_chat_url(new_config.llm.url)
-            api.llm_agent._llm_model = new_config.llm.model
-            api.llm_agent._llm_api_key = new_config.llm.api_key
-            api.llm_agent._context_tokens = new_config.llm.context_tokens
-            api.llm_agent._max_output_tokens = new_config.llm.max_output_tokens
+        if app_state.llm_agent:
+            app_state.llm_agent.invalidate_tools_cache()
+            app_state.llm_agent._error_handling = new_config.error_handling
+            app_state.llm_agent._pipeline_gates = new_config.pipeline_gates
+            app_state.llm_agent._mcp_servers = new_config.mcp_servers
+            app_state.llm_agent._llm_url = new_config.llm.url.rstrip("/")
+            app_state.llm_agent._llm_chat_url = app_state.llm_agent._resolve_chat_url(new_config.llm.url)
+            app_state.llm_agent._llm_model = new_config.llm.model
+            app_state.llm_agent._llm_api_key = new_config.llm.api_key
+            app_state.llm_agent._context_tokens = new_config.llm.context_tokens
+            app_state.llm_agent._max_output_tokens = new_config.llm.max_output_tokens
 
         return {"saved": True}
     except Exception as e:
@@ -221,7 +221,7 @@ async def admin_mcp_test(request: Request):
 @router.post("/api/admin/llm-test")
 async def admin_llm_test(request: Request):
     """Test LLM agent with a user message (admin only). Uses current config."""
-    if not api.llm_agent:
+    if not app_state.llm_agent:
         raise HTTPException(status_code=503, detail="LLM agent not initialized")
 
     body = await request.json()
@@ -230,7 +230,7 @@ async def admin_llm_test(request: Request):
         raise HTTPException(status_code=400, detail="Empty message")
 
     # Use the error handling instructions as system prompt context
-    eh = api.llm_agent._error_handling
+    eh = app_state.llm_agent._error_handling
     system_prompt = (
         f"{eh.instructions}\n\n"
         f"You are chatting with a DevOps user. You have access to MCP tools "
@@ -249,9 +249,9 @@ async def admin_llm_test(request: Request):
     )
 
     try:
-        result = await api.llm_agent._run_agent(system_prompt, user_message)
-        tools_called = list(api.llm_agent._last_tools_called) if hasattr(api.llm_agent, '_last_tools_called') else []
-        api.llm_agent._record("chat", message=user_message[:200], response=result[:500] if result else "",
+        result = await app_state.llm_agent._run_agent(system_prompt, user_message)
+        tools_called = list(app_state.llm_agent._last_tools_called) if hasattr(app_state.llm_agent, '_last_tools_called') else []
+        app_state.llm_agent._record("chat", message=user_message[:200], response=result[:500] if result else "",
                           tools_called=tools_called)
         return {"response": result}
     except Exception as e:
@@ -262,9 +262,9 @@ async def admin_llm_test(request: Request):
 @router.get("/api/admin/agent-history")
 async def admin_agent_history(page: int = 1, page_size: int = 15):
     """Get LLM agent action history (admin only), paginated."""
-    if not api.llm_agent:
+    if not app_state.llm_agent:
         return {"history": [], "total": 0, "page": 1, "page_size": page_size, "total_pages": 0}
-    all_history = api.llm_agent.get_history()
+    all_history = app_state.llm_agent.get_history()
     total = len(all_history)
     total_pages = max(1, (total + page_size - 1) // page_size)
     page = max(1, min(page, total_pages))
@@ -276,17 +276,17 @@ async def admin_agent_history(page: int = 1, page_size: int = 15):
 @router.get("/api/admin/error-detector-status")
 async def get_error_detector_status():
     """Diagnostic endpoint: return the error detector's internal state."""
-    if not api.error_detector:
+    if not app_state.error_detector:
         return {"error": "Error detector not initialized"}
-    return api.error_detector.get_status()
+    return app_state.error_detector.get_status()
 
 
 @router.get("/api/admin/victorialogs-status")
 async def get_victorialogs_status() -> Dict[str, Any]:
     """Diagnostic endpoint: VictoriaLogs reachability and records per kind over 24 h."""
-    if not api.logstore:
+    if not app_state.logstore:
         return {"error": "Log store not configured"}
-    return await api.logstore.status()
+    return await app_state.logstore.status()
 
 
 @router.get("/api/admin/victorialogs-probe")
@@ -296,6 +296,6 @@ async def victorialogs_probe() -> Dict[str, Any]:
     Enforced by auth_middleware: every /api/admin/ route requires an admin JWT.
     The record is a ``kind=selftest`` one, never mixed with container logs.
     """
-    if not api.logstore:
+    if not app_state.logstore:
         return {"error": "Log store not configured"}
-    return await api.logstore.probe()
+    return await app_state.logstore.probe()

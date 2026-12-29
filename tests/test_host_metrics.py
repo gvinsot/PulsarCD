@@ -34,7 +34,7 @@ def test_names_are_unchanged_when_the_manager_hostname_is_unknown_or_identical()
 
 
 def _serve(monkeypatch, rows, failing=()):
-    import backend.api as api
+    from backend import app_state
 
     async def latest(name):
         if name in failing:
@@ -43,8 +43,8 @@ def _serve(monkeypatch, rows, failing=()):
 
     # Fresh doubles: patching the session-wide AsyncMock would leave the
     # attribute deleted for the next test once monkeypatch undoes it.
-    monkeypatch.setattr(api, "collector", _collector(nodes=("server-c", "server-d")))
-    monkeypatch.setattr(api, "logstore", AsyncMock(get_latest_host_metrics=AsyncMock(side_effect=latest)))
+    monkeypatch.setattr(app_state, "collector", _collector(nodes=("server-c", "server-d")))
+    monkeypatch.setattr(app_state, "logstore", AsyncMock(get_latest_host_metrics=AsyncMock(side_effect=latest)))
 
 
 def test_metrics_endpoint_returns_the_manager_disk_under_both_names(client, auth_headers, monkeypatch):

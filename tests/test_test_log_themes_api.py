@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from backend import api
+from backend import app_state, background_actions
 from backend import test_log_themes as themes
 from backend.auth import create_token
 from backend.pipeline_state import PipelineStateManager
@@ -17,9 +17,9 @@ RESULT = {"groups": [{"label": "Authentication", "entry_ids": ["test-1"]}], "mod
 
 @pytest.fixture
 def test_action(client, monkeypatch):
-    action = api.BackgroundAction("theme-test-action", "test", "demo")
+    action = background_actions.BackgroundAction("theme-test-action", "test", "demo")
     action.append_output("tests/auth.py::test_expired_token PASSED")
-    monkeypatch.setitem(api._background_actions, action.id, action)
+    monkeypatch.setitem(app_state._background_actions, action.id, action)
     return action
 
 
@@ -35,7 +35,7 @@ def test_theme_grouping_requires_authentication(client, test_action, monkeypatch
 
 
 def test_viewer_cannot_trigger_theme_grouping(client, test_action, monkeypatch):
-    token = create_token("watcher@example.com", api.settings.auth.jwt_secret, 1,
+    token = create_token("watcher@example.com", app_state.settings.auth.jwt_secret, 1,
                          role="viewer", auth_source="google")
     group = AsyncMock(return_value=RESULT)
     monkeypatch.setattr(themes, "group_test_themes", group)
@@ -55,7 +55,7 @@ def test_admin_gets_theme_suggestions_without_changing_action(client, auth_heade
 
 
 def test_unknown_action_is_rejected_before_provider_call(client, auth_headers, monkeypatch):
-    monkeypatch.setattr(api, "pipeline_state", None)
+    monkeypatch.setattr(app_state, "pipeline_state", None)
     group = AsyncMock(return_value=RESULT)
     monkeypatch.setattr(themes, "group_test_themes", group)
     response = client.post(path("unknown-theme-action"), json={"entries": ENTRIES}, headers=auth_headers)
@@ -114,7 +114,7 @@ def test_restored_test_action_can_be_grouped(client, auth_headers, tmp_path, mon
     manager.set_stage("demo", "test", "success", "1.2.3", action_id="restored-theme-action",
                       log_lines=["tests/auth.py::test_expired_token PASSED"])
     restored = PipelineStateManager(str(tmp_path))
-    monkeypatch.setattr(api, "pipeline_state", restored)
+    monkeypatch.setattr(app_state, "pipeline_state", restored)
     group = AsyncMock(return_value=RESULT)
     monkeypatch.setattr(themes, "group_test_themes", group)
 

@@ -12,6 +12,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 
 import structlog
 
+from . import app_state
 from .background_actions import BackgroundAction, register_action
 from .deploy_rollback import deploy_stage_with_rollback
 from .pipeline_runner import _notify_agent_failure, _set_pipeline
@@ -24,7 +25,7 @@ QA_MANUAL_GATE_REASON = "Manual transition — waiting for user approval after Q
 def _new_action(action_type: str, repo_name: str, host: Optional[str] = None) -> BackgroundAction:
     action = BackgroundAction(str(uuid.uuid4())[:8], action_type, repo_name)
     action.host = host
-    register_action(api._background_actions, action)
+    register_action(app_state._background_actions, action)
     return action
 
 
@@ -131,7 +132,7 @@ def start_deploy(
     own_id: Dict[str, Optional[str]] = {f"{stage}_id": action.id}
     # A tag names the version to show, and has no build of its own to link to.
     shown_version = tag.lstrip("v") if tag else version
-    build_id = None if tag else api.pipeline_state.get_legacy(repo_name).get("build_action_id")
+    build_id = None if tag else app_state.pipeline_state.get_legacy(repo_name).get("build_action_id")
     _set_pipeline(repo_name, stage, "running", shown_version, build_id=build_id, **own_id)
 
     def on_success() -> None:
@@ -142,7 +143,7 @@ def start_deploy(
         # Mark QA success first so current_version is updated, then apply the
         # always-manual gate before the production deploy.
         _set_pipeline(repo_name, "qa", "success", shown_version, log_lines=log, **own_id)
-        api.pipeline_state.record_gate(repo_name, "qa_to_deploy", False,
+        app_state.pipeline_state.record_gate(repo_name, "qa_to_deploy", False,
                                        QA_MANUAL_GATE_REASON, version=shown_version)
         _set_pipeline(repo_name, "qa", "gate_rejected", shown_version, log_lines=log, **own_id)
 
@@ -150,13 +151,9 @@ def start_deploy(
         action, stage, shown_version, host_name,
         # Rolls back to the last good version if post-deploy verification fails
         lambda: deploy_stage_with_rollback(
-            deployer, api.pipeline_state, repo_name, ssh_url, version=version, tag=tag, qa=qa,
+            deployer, app_state.pipeline_state, repo_name, ssh_url, version=version, tag=tag, qa=qa,
             output_callback=action.append_output, cancel_event=action.cancel_event,
         ),
         {"deploy_id": None, "qa_id": None, **own_id}, on_success,
     ))
     return action
-
-
-# Imported last, like pipeline_runner: backend.api is only used at call time.
-from . import api  # noqa: E402

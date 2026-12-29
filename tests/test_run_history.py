@@ -528,32 +528,32 @@ class TestAgainstVictoriaLogs:
 
 class TestApiWiring:
     def test_set_pipeline_feeds_the_recorder(self, monkeypatch, tmp_path):
-        import backend.api as api_module
+        from backend import app_state, pipeline_runner
         from backend.pipeline_state import PipelineStateManager
 
         observed = []
-        monkeypatch.setattr(api_module, "pipeline_state", PipelineStateManager(data_dir=str(tmp_path)))
+        monkeypatch.setattr(app_state, "pipeline_state", PipelineStateManager(data_dir=str(tmp_path)))
         monkeypatch.setattr(run_history.recorder, "observe",
                             lambda *a, **kw: observed.append((a, kw)))
-        api_module._set_pipeline("repo", "deploy", "running", "1.0.0", deploy_id="d1")
-        api_module._set_pipeline("repo", "done", "success", "1.0.0", deploy_id="d1", log_lines=["ok"])
+        pipeline_runner._set_pipeline("repo", "deploy", "running", "1.0.0", deploy_id="d1")
+        pipeline_runner._set_pipeline("repo", "done", "success", "1.0.0", deploy_id="d1", log_lines=["ok"])
         assert observed[0] == (("repo", "deploy", "running", "1.0.0"),
                                {"action_id": "d1", "log_lines": None})
         assert observed[1] == (("repo", "done", "success", "1.0.0"),
                                {"action_id": "d1", "log_lines": ["ok"]})
 
     def test_log_source_resolves_through_pipeline_state(self, monkeypatch, tmp_path):
-        import backend.api as api_module
+        from backend import app_state, background_actions, pipeline_runner
         from backend.pipeline_state import PipelineStateManager
 
         mgr = PipelineStateManager(data_dir=str(tmp_path))
         mgr.set_pipeline("repo", "build", "running", "1.0", build_id="zz1")
-        monkeypatch.setattr(api_module, "pipeline_state", mgr)
-        action = api_module.BackgroundAction("zz1", "build", "repo")
+        monkeypatch.setattr(app_state, "pipeline_state", mgr)
+        action = background_actions.BackgroundAction("zz1", "build", "repo")
         action.append_output("hello")
-        monkeypatch.setitem(api_module._background_actions, "zz1", action)
-        assert api_module._run_history_log_source("repo", "build", None) == ["hello"]
-        assert api_module._run_history_log_source("repo", "build", "nope") is None
+        monkeypatch.setitem(app_state._background_actions, "zz1", action)
+        assert pipeline_runner._run_history_log_source("repo", "build", None) == ["hello"]
+        assert pipeline_runner._run_history_log_source("repo", "build", "nope") is None
 
 
 class TestEndpoints:
@@ -710,16 +710,16 @@ class TestRedaction:
 
 class TestCancelWiring:
     def test_cancel_qa_deploy_reports_the_qa_stage(self, client, auth_headers, monkeypatch, tmp_path):
-        import backend.api as api_module
+        from backend import app_state, background_actions
         from backend.pipeline_state import PipelineStateManager
 
-        monkeypatch.setattr(api_module, "pipeline_state", PipelineStateManager(data_dir=str(tmp_path)))
+        monkeypatch.setattr(app_state, "pipeline_state", PipelineStateManager(data_dir=str(tmp_path)))
         seen = []
         monkeypatch.setattr(
             run_history.recorder, "observe",
             lambda *a, **kw: seen.append((a, kw, run_history._actor_var.get())))
-        action = api_module.BackgroundAction("qa1", "qa-deploy", "repo")
-        monkeypatch.setitem(api_module._background_actions, "qa1", action)
+        action = background_actions.BackgroundAction("qa1", "qa-deploy", "repo")
+        monkeypatch.setitem(app_state._background_actions, "qa1", action)
 
         resp = client.post("/api/stacks/actions/qa1/cancel", headers=auth_headers)
         assert resp.status_code == 200, resp.text

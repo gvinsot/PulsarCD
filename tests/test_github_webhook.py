@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 
 import pytest
 
+from backend import app_state, pipeline_runner
 from backend.config import GitHubConfig
 from backend.github_webhook import (
     DeliveryCache,
@@ -23,6 +24,7 @@ from backend.github_webhook import (
     parse_push,
     verify_signature,
 )
+from backend.routes import webhooks as webhooks_routes
 
 SECRET = "webhook-test-secret"
 URL = "/api/webhooks/github"
@@ -185,10 +187,8 @@ class TestParsing:
 @pytest.fixture
 def webhook(client, monkeypatch):
     """Configure the webhook secret and isolate auto-build state per test."""
-    import backend.api as api
-
     gh_config = GitHubConfig(token="t", webhook_secret=SECRET)
-    monkeypatch.setattr(api.settings, "github", gh_config)
+    monkeypatch.setattr(app_state.settings, "github", gh_config)
 
     gh = MagicMock()
     gh.is_configured = MagicMock(return_value=True)
@@ -203,22 +203,22 @@ def webhook(client, monkeypatch):
     gh.get_next_version = AsyncMock(return_value="1.2.4")
     gh.create_tag = AsyncMock(return_value={"success": True})
     gh.invalidate_repo_cache = MagicMock()
-    monkeypatch.setattr(api, "github_service", gh)
+    monkeypatch.setattr(app_state, "github_service", gh)
 
     trigger = AsyncMock(return_value=True)
-    monkeypatch.setattr(api, "_trigger_pipeline", trigger)
+    monkeypatch.setattr(pipeline_runner, "_trigger_pipeline", trigger)
 
     ps = MagicMock()
     ps.get_transition_config = MagicMock(return_value=None)
-    monkeypatch.setattr(api, "pipeline_state", ps)
+    monkeypatch.setattr(app_state, "pipeline_state", ps)
 
     state = {}
-    monkeypatch.setattr(api, "_auto_build_state", state)
+    monkeypatch.setattr(app_state, "_auto_build_state", state)
     # Retry the listing immediately instead of waiting for GitHub to catch up.
-    monkeypatch.setattr(api, "_WEBHOOK_LISTING_RETRY_DELAYS", (0, 0, 0))
-    monkeypatch.setattr(api, "_webhook_deliveries", DeliveryCache())
+    monkeypatch.setattr(webhooks_routes, "_WEBHOOK_LISTING_RETRY_DELAYS", (0, 0, 0))
+    monkeypatch.setattr(webhooks_routes, "_webhook_deliveries", DeliveryCache())
 
-    return {"api": api, "gh": gh, "trigger": trigger, "state": state,
+    return {"gh": gh, "trigger": trigger, "state": state,
             "pipeline_state": ps, "config": gh_config}
 
 
@@ -269,7 +269,7 @@ class TestAuthAndConfig:
         assert resp.status_code == 400
 
     def test_payload_too_large(self, webhook, client, monkeypatch):
-        monkeypatch.setattr(webhook["api"], "_WEBHOOK_MAX_PAYLOAD_BYTES", 10)
+        monkeypatch.setattr(webhooks_routes, "_WEBHOOK_MAX_PAYLOAD_BYTES", 10)
         resp = _post(client, _push_payload())
         assert resp.status_code == 413
 
@@ -323,7 +323,7 @@ class TestEvents:
                          run_history._commit_var.get()))
             return True
 
-        monkeypatch.setattr(webhook["api"], "_trigger_pipeline", _trigger)
+        monkeypatch.setattr(pipeline_runner, "_trigger_pipeline", _trigger)
         webhook["state"]["app"] = {"last_sha": OLD_SHA, "building": False}
         assert _post(client, _push_payload()).status_code == 202
         assert _wait_for(lambda: seen)
@@ -435,8 +435,7 @@ class TestDeduplication:
         webhook["state"]["app"] = {"last_sha": OLD_SHA, "building": False}
         _post(client, _push_payload())
         assert _wait_for(lambda: webhook["state"]["app"]["last_sha"] == OLD_SHA)
-        api = webhook["api"]
-        assert not api._sha_already_handled(webhook["state"]["app"], NEW_SHA)
+        assert not pipeline_runner._sha_already_handled(webhook["state"]["app"], NEW_SHA)
 
 
     def test_stale_listing_does_not_build_previous_release(self, webhook, client):
@@ -455,7 +454,7 @@ class TestDeduplication:
         assert webhook["gh"].get_repo_commits.await_count == 3  # one per retry
         # Handed back: the poller re-reads the repo until it builds the commit.
         assert state["recheck_until"] > time.monotonic()
-        assert not webhook["api"]._sha_already_handled(state, NEW_SHA)
+        assert not pipeline_runner._sha_already_handled(state, NEW_SHA)
 
     def test_listing_catching_up_builds_pushed_commit(self, webhook, client):
         webhook["gh"].get_repo_commits.side_effect = [
@@ -477,12 +476,11 @@ class TestDeduplication:
         webhook["trigger"].assert_not_awaited()
 
     def test_superseded_push_stops_quietly(self, webhook, client):
-        api = webhook["api"]
         state = {"last_sha": OLD_SHA, "building": False}
         webhook["state"]["app"] = state
 
         async def newer_push_lands(*a, **k):
-            api._advance_last_sha(state, "c" * 40)  # a newer delivery claimed C
+            pipeline_runner._advance_last_sha(state, "c" * 40)  # a newer delivery claimed C
             return {"commits": [{"sha": OLD_SHA}]}
         webhook["gh"].get_repo_commits.side_effect = newer_push_lands
         _post(client, _push_payload())
@@ -504,7 +502,7 @@ class TestDeduplication:
 
 class TestPollerBookkeeping:
     def test_advance_remembers_previous_heads(self):
-        from backend.api import _advance_last_sha, _sha_already_handled
+        from backend.pipeline_runner import _advance_last_sha, _sha_already_handled
         state = {"last_sha": OLD_SHA}
         _advance_last_sha(state, NEW_SHA)
         assert state["last_sha"] == NEW_SHA
@@ -514,26 +512,24 @@ class TestPollerBookkeeping:
         assert not _sha_already_handled(state, "c" * 40)
 
     def test_seen_shas_bounded(self):
-        from backend.api import _SEEN_SHAS_KEEP, _advance_last_sha
+        from backend.pipeline_runner import _SEEN_SHAS_KEEP, _advance_last_sha
         state = {}
         for i in range(_SEEN_SHAS_KEEP + 10):
             _advance_last_sha(state, f"{i:040d}")
         assert len(state["seen_shas"]) == _SEEN_SHAS_KEEP
 
     def test_poll_interval_longer_with_webhook(self, webhook):
-        api = webhook["api"]
         webhook["config"].webhook_poll_interval = 300
-        assert api._auto_build_poll_interval() == 300
+        assert pipeline_runner._auto_build_poll_interval() == 300
         webhook["config"].webhook_poll_interval = 1  # never faster than the default
-        assert api._auto_build_poll_interval() == api.AUTO_BUILD_POLL_INTERVAL
+        assert pipeline_runner._auto_build_poll_interval() == pipeline_runner.AUTO_BUILD_POLL_INTERVAL
         webhook["config"].webhook_secret = None
-        assert api._auto_build_poll_interval() == api.AUTO_BUILD_POLL_INTERVAL
+        assert pipeline_runner._auto_build_poll_interval() == pipeline_runner.AUTO_BUILD_POLL_INTERVAL
 
     def test_poller_does_not_rebuild_webhook_commit(self, webhook):
         """Run the poller for one cycle after a webhook build: no second build."""
-        api = webhook["api"]
         gh = webhook["gh"]
-        api._auto_build_state["app"] = {"last_sha": NEW_SHA, "building": False,
+        app_state._auto_build_state["app"] = {"last_sha": NEW_SHA, "building": False,
                                         "seen_shas": [OLD_SHA]}
         gh.get_starred_repos.return_value = [{
             "name": "app", "full_name": "octo/app", "owner": "octo",
@@ -548,13 +544,13 @@ class TestPollerBookkeeping:
                 if len(sleeps) > 1:  # initial delay, then one full cycle
                     raise asyncio.CancelledError
 
-            orig = api.asyncio.sleep
-            api.asyncio.sleep = fake_sleep
+            orig = pipeline_runner.asyncio.sleep
+            pipeline_runner.asyncio.sleep = fake_sleep
             try:
                 with pytest.raises(asyncio.CancelledError):
-                    await api.auto_build_poller()
+                    await pipeline_runner.auto_build_poller()
             finally:
-                api.asyncio.sleep = orig
+                pipeline_runner.asyncio.sleep = orig
 
         # Both the fresh listing and a stale one showing the previous head.
         asyncio.run(run(NEW_SHA))
@@ -565,9 +561,8 @@ class TestPollerBookkeeping:
         assert webhook["trigger"].await_count == 1
 
     def test_poller_rechecks_commit_pushed_during_build(self, webhook):
-        api = webhook["api"]
         gh = webhook["gh"]
-        api._auto_build_state["app"] = {"last_sha": OLD_SHA, "building": True}
+        app_state._auto_build_state["app"] = {"last_sha": OLD_SHA, "building": True}
         gh.get_starred_repos.return_value = [{
             "name": "app", "full_name": "octo/app", "owner": "octo",
             "ssh_url": "git@github.com:octo/app.git", "pushed_at": "t1"}]
@@ -579,28 +574,27 @@ class TestPollerBookkeeping:
             cycles.append(1)
             if len(cycles) == 2:
                 # First cycle saw the build running; let it finish.
-                api._auto_build_state["app"]["building"] = False
+                app_state._auto_build_state["app"]["building"] = False
             if len(cycles) > 2:
                 raise asyncio.CancelledError
 
-        orig = api.asyncio.sleep
-        api.asyncio.sleep = fake_sleep
+        orig = pipeline_runner.asyncio.sleep
+        pipeline_runner.asyncio.sleep = fake_sleep
         try:
             with pytest.raises(asyncio.CancelledError):
-                asyncio.run(api.auto_build_poller())
+                asyncio.run(pipeline_runner.auto_build_poller())
         finally:
-            api.asyncio.sleep = orig
+            pipeline_runner.asyncio.sleep = orig
         # pushed_at never changed between the cycles, yet the commit was built.
         assert webhook["trigger"].await_count == 1
-        assert "recheck" not in api._auto_build_state["app"]
+        assert "recheck" not in app_state._auto_build_state["app"]
 
     def test_poller_rechecks_after_handback_past_stale_listing(self, webhook):
         """After a hand-back the poller keeps reading the repo even when its
         first read is still stale and pushed_at never changes again."""
-        api = webhook["api"]
         gh = webhook["gh"]
-        api._auto_build_state["app"] = {"last_sha": OLD_SHA, "building": False}
-        api._request_recheck(api._auto_build_state["app"])
+        app_state._auto_build_state["app"] = {"last_sha": OLD_SHA, "building": False}
+        webhooks_routes._request_recheck(app_state._auto_build_state["app"])
         gh.get_starred_repos.return_value = [{
             "name": "app", "full_name": "octo/app", "owner": "octo",
             "ssh_url": "git@github.com:octo/app.git", "pushed_at": "t1"}]
@@ -616,12 +610,12 @@ class TestPollerBookkeeping:
             if len(cycles) > 2:
                 raise asyncio.CancelledError
 
-        orig = api.asyncio.sleep
-        api.asyncio.sleep = fake_sleep
+        orig = pipeline_runner.asyncio.sleep
+        pipeline_runner.asyncio.sleep = fake_sleep
         try:
             with pytest.raises(asyncio.CancelledError):
-                asyncio.run(api.auto_build_poller())
+                asyncio.run(pipeline_runner.auto_build_poller())
         finally:
-            api.asyncio.sleep = orig
+            pipeline_runner.asyncio.sleep = orig
         assert webhook["trigger"].await_count == 1
-        assert api._auto_build_state["app"]["last_sha"] == NEW_SHA
+        assert app_state._auto_build_state["app"]["last_sha"] == NEW_SHA

@@ -26,7 +26,7 @@ déploiement.
 | Besoin | Point de départ |
 | --- | --- |
 | Routes HTTP et autorisations | `backend/routes/`, `backend/auth_middleware.py` |
-| Initialisation et état partagé | `backend/api.py`, `backend/main.py` |
+| Initialisation et état partagé | `backend/app_state.py`, `backend/lifespan.py`, `backend/api.py`, `backend/main.py` |
 | Configuration | `backend/config.py`, `backend/config_file.py`, `backend/models.py` |
 | Pipeline et déploiement | `backend/pipeline_runner.py`, `backend/github_service.py`, `scripts/` |
 | Collecte sur les hôtes | `agent/` (Go, voir `agent/AGENTS.md`) |

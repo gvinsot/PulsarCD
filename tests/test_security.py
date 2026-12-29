@@ -28,6 +28,8 @@ from starlette.responses import JSONResponse
 from starlette.testclient import TestClient as ASGITestClient
 
 import backend.api as api_module
+from backend import app_state, auth_middleware
+from backend.routes import auth as auth_routes
 from backend.auth import create_token
 
 
@@ -37,7 +39,7 @@ from backend.auth import create_token
 
 def _headers(role: str, username: str = "sec-tester", epoch: int = 0) -> dict:
     """Authorization header for a JWT carrying the given role."""
-    token = create_token(username, api_module.settings.auth.jwt_secret, 1,
+    token = create_token(username, app_state.settings.auth.jwt_secret, 1,
                          role=role, token_epoch=epoch)
     return {"Authorization": f"Bearer {token}"}
 
@@ -47,7 +49,7 @@ def _agent_auth(key: str = "test-agent-key") -> dict:
 
 
 def _admin_token() -> str:
-    return create_token("sec-tester", api_module.settings.auth.jwt_secret, 1, role="admin")
+    return create_token("sec-tester", app_state.settings.auth.jwt_secret, 1, role="admin")
 
 
 # ===========================================================================
@@ -147,7 +149,7 @@ class TestC2RoleEnforcement:
 
     def test_task_creation_is_not_in_the_allowlist(self, client):
         """/api/tasks/create runs the LLM agent: that is a side effect."""
-        assert "/api/tasks/create" not in api_module._READ_ONLY_POST_PATHS
+        assert "/api/tasks/create" not in auth_middleware._READ_ONLY_POST_PATHS
         resp = client.post("/api/tasks/create", json={}, headers=_headers("viewer"))
         assert resp.status_code == 403
 
@@ -176,10 +178,10 @@ def _mcp_client(require_admin: bool):
 @pytest.fixture
 def mcp_api_key(client):
     """Provision a dedicated MCP API key for the duration of a test."""
-    previous = api_module.settings.mcp.api_key
-    api_module.settings.mcp.api_key = "mcp-service-credential-value"
-    yield api_module.settings.mcp.api_key
-    api_module.settings.mcp.api_key = previous
+    previous = app_state.settings.mcp.api_key
+    app_state.settings.mcp.api_key = "mcp-service-credential-value"
+    yield app_state.settings.mcp.api_key
+    app_state.settings.mcp.api_key = previous
 
 
 class TestC3MCPAuthorization:
@@ -261,20 +263,20 @@ class TestC3MCPAuthorization:
     def test_a_revoked_token_does_not_work_on_mcp(self, client):
         """M3 must also cover the MCP surface: it deploys to the Swarm."""
         headers = _headers("admin", epoch=1)
-        with patch.object(api_module, "user_manager", _um(999)):
+        with patch.object(app_state, "user_manager", _um(999)):
             resp = _mcp_client(True).get("/mcp", headers=headers)
         assert resp.status_code == 401
         assert resp.json()["error"] == "Token has been revoked"
 
     def test_a_deleted_account_token_does_not_work_on_mcp(self, client):
         """token_epoch_for() returning None means the account is gone."""
-        with patch.object(api_module, "user_manager", _um(None)):
+        with patch.object(app_state, "user_manager", _um(None)):
             resp = _mcp_client(False).get("/mcp", headers=_headers("viewer"))
         assert resp.status_code == 401
 
     def test_a_current_token_still_works_on_mcp(self, client):
         """The revocation gate must not lock out a legitimate session."""
-        with patch.object(api_module, "user_manager", _um(7)):
+        with patch.object(app_state, "user_manager", _um(7)):
             resp = _mcp_client(True).get("/mcp", headers=_headers("admin", epoch=7))
         assert resp.status_code == 200
 
@@ -340,7 +342,7 @@ class TestMCPTransportSecurity:
                                         mcp_actions, mcp_read)
         read_app = MCPAuthMiddleware(get_mcp_read_app(), require_admin=False)
         actions_app = MCPAuthMiddleware(get_mcp_actions_app(), require_admin=True)
-        secret = api_module.settings.auth.jwt_secret
+        secret = app_state.settings.auth.jwt_secret
         admin = create_token("sec-tester", secret, 1, role="admin")
         viewer = create_token("sec-tester", secret, 1, role="viewer")
         async with mcp_read.session_manager.run(), mcp_actions.session_manager.run():
@@ -561,13 +563,13 @@ class TestH2HealthDisclosure:
         """A connection error can carry host names and credentials."""
         broken = MagicMock()
         broken.health = AsyncMock(return_value=False)
-        with patch.object(api_module, "logstore", broken):
+        with patch.object(app_state, "logstore", broken):
             resp = client.get("/api/health")
         assert resp.status_code == 200
         assert resp.json() == {"status": "healthy", "service": "pulsarcd", "victorialogs": "error"}
 
     def test_only_the_exact_health_path_is_public(self, client):
-        assert "/api/health" not in api_module._AUTH_EXEMPT_PREFIXES
+        assert "/api/health" not in auth_middleware._AUTH_EXEMPT_PREFIXES
         assert client.get("/api/health/victorialogs").status_code == 401
         assert client.get("/api/health/anything").status_code == 401
 
@@ -594,7 +596,7 @@ class TestH5AgentKeyScope:
     EXEC = "/api/agent/action?agent_id=a1&action_type=exec&container_id=c1&command=id"
 
     def test_agent_key_routes_are_limited_to_the_three_poll_routes(self):
-        assert api_module._AGENT_KEY_ROUTES == frozenset({
+        assert auth_middleware._AGENT_KEY_ROUTES == frozenset({
             ("GET", "/api/agent/actions"),
             ("POST", "/api/agent/result"),
             ("POST", "/api/agent/system-error"),
@@ -631,13 +633,13 @@ class TestH5AgentKeyScope:
         assert resp.status_code == 401
 
     def test_agent_key_comparison_is_constant_time(self):
-        assert api_module._agent_key_matches("secret", "secret") is True
-        assert api_module._agent_key_matches("secret", "secreu") is False
-        assert api_module._agent_key_matches("", "secret") is False
-        assert api_module._agent_key_matches("secret", "") is False
+        assert auth_middleware._agent_key_matches("secret", "secret") is True
+        assert auth_middleware._agent_key_matches("secret", "secreu") is False
+        assert auth_middleware._agent_key_matches("", "secret") is False
+        assert auth_middleware._agent_key_matches("secret", "") is False
 
     def test_per_agent_keys_bind_a_key_to_its_agent(self, client):
-        auth = api_module.settings.auth
+        auth = app_state.settings.auth
         previous = auth.agent_keys
         auth.agent_keys = {"a1": "key-1", "a2": "key-2"}
         try:
@@ -674,17 +676,17 @@ class TestM1TokenTransport:
         assert resp.status_code == 401
 
     def test_query_token_is_still_accepted_on_the_sse_stream(self, client):
-        from backend.api import BackgroundAction
+        from backend.background_actions import BackgroundAction
         action_id = str(uuid.uuid4())[:8]
         action = BackgroundAction(action_id, "build", "myrepo")
         action.status = "completed"
-        api_module._background_actions[action_id] = action
+        app_state._background_actions[action_id] = action
         resp = client.get(
             f"/api/stacks/actions/{action_id}/logs/stream?offset=0&token={_admin_token()}")
         assert resp.status_code == 200
 
     def test_the_allowlist_covers_only_the_two_header_less_clients(self):
-        pattern = api_module._QUERY_TOKEN_PATH_RE
+        pattern = auth_middleware._QUERY_TOKEN_PATH_RE
         assert pattern.match("/api/stacks/actions/abc/logs/stream")
         assert pattern.match("/api/terminal/ws")
         assert not pattern.match("/api/containers")
@@ -729,12 +731,12 @@ class TestSessionTokenHeaderValidation:
 
     def test_a_crit_header_the_library_does_not_understand_is_refused(self):
         from backend.auth import decode_token
-        secret = api_module.settings.auth.jwt_secret
+        secret = app_state.settings.auth.jwt_secret
         with pytest.raises(jwt.PyJWTError):
             decode_token(self._token_with_crit_header(secret), secret)
 
     def test_a_crit_token_is_refused_end_to_end(self, client):
-        token = self._token_with_crit_header(api_module.settings.auth.jwt_secret)
+        token = self._token_with_crit_header(app_state.settings.auth.jwt_secret)
         resp = client.get("/api/containers",
                           headers={"Authorization": f"Bearer {token}"})
         assert resp.status_code == 401
@@ -742,7 +744,7 @@ class TestSessionTokenHeaderValidation:
     def test_a_plain_token_still_decodes(self):
         """The hardening must not reject legitimate tokens."""
         from backend.auth import decode_token
-        secret = api_module.settings.auth.jwt_secret
+        secret = app_state.settings.auth.jwt_secret
         token = create_token("sec-tester", secret, 1, role="admin")
         payload = decode_token(token, secret)
         assert payload["sub"] == "sec-tester"
@@ -777,13 +779,13 @@ class TestTerminalWebSocketAuthorization:
 
     def test_viewer_is_refused(self, client):
         """A viewer must not obtain a shell on the swarm manager."""
-        viewer = create_token("bob", api_module.settings.auth.jwt_secret, 1, role="viewer")
+        viewer = create_token("bob", app_state.settings.auth.jwt_secret, 1, role="viewer")
         assert self._close_code(client, f"token={viewer}") == 4003
 
     def test_revoked_token_is_refused(self, client):
-        token = create_token("bob", api_module.settings.auth.jwt_secret, 1,
+        token = create_token("bob", app_state.settings.auth.jwt_secret, 1,
                              role="admin", token_epoch=1)
-        with patch.object(api_module, "user_manager", _um(999)):
+        with patch.object(app_state, "user_manager", _um(999)):
             assert self._close_code(client, f"token={token}") == 4001
 
 
@@ -803,32 +805,32 @@ class TestM3TokenRevocation:
 
     def test_token_older_than_the_account_epoch_is_refused(self, client):
         headers = _headers("admin", epoch=41)
-        with patch.object(api_module, "user_manager", _um(42)):
+        with patch.object(app_state, "user_manager", _um(42)):
             resp = client.get("/api/containers", headers=headers)
         assert resp.status_code == 401
         assert resp.json()["detail"] == "Token has been revoked"
 
     def test_current_epoch_is_accepted(self, client):
         headers = _headers("admin", epoch=42)
-        with patch.object(api_module, "user_manager", _um(42)):
+        with patch.object(app_state, "user_manager", _um(42)):
             assert client.get("/api/containers", headers=headers).status_code == 200
 
     def test_a_deleted_account_cannot_use_its_token(self, client):
         headers = _headers("admin", epoch=42)
-        with patch.object(api_module, "user_manager", _um(None)):
+        with patch.object(app_state, "user_manager", _um(None)):
             assert client.get("/api/containers", headers=headers).status_code == 401
 
     def test_revocation_also_covers_mutating_routes(self, client):
         headers = _headers("admin", epoch=1)
-        with patch.object(api_module, "user_manager", _um(999)):
+        with patch.object(app_state, "user_manager", _um(999)):
             assert client.post("/api/stacks/build", headers=headers).status_code == 401
 
     def test_a_non_numeric_epoch_claim_is_refused(self, client):
         """The claim is attacker-shaped input: it must not crash or fail open."""
         headers = {"Authorization": "Bearer " + jwt.encode(
             {"sub": "bob", "role": "admin", "epoch": "not-a-number"},
-            api_module.settings.auth.jwt_secret, algorithm="HS256")}
-        with patch.object(api_module, "user_manager", _um(5)):
+            app_state.settings.auth.jwt_secret, algorithm="HS256")}
+        with patch.object(app_state, "user_manager", _um(5)):
             assert client.get("/api/containers", headers=headers).status_code == 401
 
     def test_a_break_glass_password_change_bumps_the_epoch(self, tmp_path, monkeypatch):
@@ -854,11 +856,11 @@ class TestM3TokenRevocation:
     def test_a_google_token_is_checked_against_the_allowlist(self, client):
         """Routing on the `auth` claim: the local store must not answer for it."""
         from backend.auth import create_token as _create
-        token = _create("bob@example.com", api_module.settings.auth.jwt_secret, 1,
+        token = _create("bob@example.com", app_state.settings.auth.jwt_secret, 1,
                         role="admin", token_epoch=41, auth_source="google")
         headers = {"Authorization": f"Bearer {token}"}
-        with patch.object(api_module, "email_allowlist", _um(42)), \
-             patch.object(api_module, "user_manager", _um(0)):
+        with patch.object(app_state, "email_allowlist", _um(42)), \
+             patch.object(app_state, "user_manager", _um(0)):
             assert client.get("/api/containers", headers=headers).status_code == 401
 
 
@@ -1306,13 +1308,13 @@ class TestPolicyPathMatchesTheRouter:
 
     def test_route_path_ignores_the_host_header(self):
         """The helper reads the scope, never the reconstructed URL."""
-        assert api_module._route_path({"path": "/api/config"}) == "/api/config"
+        assert auth_middleware._route_path({"path": "/api/config"}) == "/api/config"
 
     def test_route_path_strips_root_path_like_starlette(self):
         scope = {"path": "/pulsarcd/api/config", "root_path": "/pulsarcd"}
-        assert api_module._route_path(scope) == "/api/config"
+        assert auth_middleware._route_path(scope) == "/api/config"
         from starlette._utils import get_route_path
-        assert api_module._route_path(scope) == get_route_path(scope)
+        assert auth_middleware._route_path(scope) == get_route_path(scope)
 
     @pytest.mark.parametrize("host", ["x?", "x#", "x/y", "x?a=b"])
     def test_a_hostile_host_header_does_not_skip_authentication(self, client, host):
@@ -1354,12 +1356,12 @@ class TestHostDisclosure:
     @pytest.fixture
     def one_ssh_host(self, client):
         from backend.config import HostConfig
-        previous = api_module.settings.hosts
-        api_module.settings.hosts = [HostConfig(
+        previous = app_state.settings.hosts
+        app_state.settings.hosts = [HostConfig(
             name="swarm-mgr", hostname="10.0.0.5", port=22,
             username="root", mode="ssh", swarm_manager=True)]
         yield
-        api_module.settings.hosts = previous
+        app_state.settings.hosts = previous
 
     def test_a_viewer_gets_names_only(self, client, one_ssh_host):
         resp = client.get("/api/hosts", headers=_headers("viewer"))
@@ -1403,10 +1405,10 @@ class TestAgentIdentityBinding:
 
     @pytest.fixture
     def per_agent_keys(self, client):
-        previous = api_module.settings.auth.agent_keys
-        api_module.settings.auth.agent_keys = {"agent-a": "key-a", "agent-b": "key-b"}
+        previous = app_state.settings.auth.agent_keys
+        app_state.settings.auth.agent_keys = {"agent-a": "key-a", "agent-b": "key-b"}
         yield
-        api_module.settings.auth.agent_keys = previous
+        app_state.settings.auth.agent_keys = previous
 
     def test_conflicting_agent_ids_are_refused(self, client, per_agent_keys):
         """Query string authenticates, body attributes: they must agree."""
@@ -1729,11 +1731,11 @@ class TestGoogleSignInEndToEnd:
         allowlist = EmailAllowlist(
             path=str(tmp_path / "allowed_emails.json"),
             admins=["boss@example.com"], viewers=["intern@example.com"])
-        api_module._login_attempts.clear()
-        with patch.object(api_module, "google_verifier", _verifier_with_test_key()), \
-             patch.object(api_module, "email_allowlist", allowlist):
+        auth_routes._login_attempts.clear()
+        with patch.object(app_state, "google_verifier", _verifier_with_test_key()), \
+             patch.object(app_state, "email_allowlist", allowlist):
             yield client
-        api_module._login_attempts.clear()
+        auth_routes._login_attempts.clear()
 
     def test_an_allowlisted_admin_reaches_an_admin_only_route(self, wired):
         resp = wired.post("/api/auth/google", json={"credential": _google_token()})
@@ -2003,7 +2005,7 @@ class TestStackEnvNeverReturnsValues:
             state[slot[env]] = content
             return True, "File saved successfully"
 
-        monkeypatch.setattr(api_module, "github_service", _Repos())
+        monkeypatch.setattr(app_state, "github_service", _Repos())
         monkeypatch.setattr(StackDeployer, "get_env_file", _get)
         monkeypatch.setattr(StackDeployer, "save_env_file", _save)
         return state
@@ -2048,7 +2050,7 @@ class TestStackEnvNeverReturnsValues:
         from backend.github_service import StackDeployer
         from backend.mcp_server import set_stack_env
 
-        monkeypatch.setattr(api_module.settings.github, "build_hosts", "server-c=192.168.1.34")
+        monkeypatch.setattr(app_state.settings.github, "build_hosts", "server-c=192.168.1.34")
         attempts = []
 
         async def save(self, repo_name, content, actor="operator", env="prod"):

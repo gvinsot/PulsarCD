@@ -1,14 +1,14 @@
 """Configuration overview and connectivity test (/api/config, /api/config/test).
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 from typing import Any, Dict
 
 from fastapi import APIRouter
 
-from .. import api
+from .. import app_state
 
 router = APIRouter()
 
@@ -34,7 +34,7 @@ async def get_config() -> Dict[str, Any]:
             "swarm_routing": h.swarm_routing,
             "swarm_autodiscover": h.swarm_autodiscover,
         }
-        for h in api.settings.hosts
+        for h in app_state.settings.hosts
     ]
 
     # Get list of active clients (including discovered nodes)
@@ -44,32 +44,32 @@ async def get_config() -> Dict[str, Any]:
             "mode": client.config.mode,
             "hostname": client.config.hostname,
         }
-        for name, client in api.collector.clients.items()
+        for name, client in app_state.collector.clients.items()
     ]
 
     return {
         "hosts": {
             "configured": configured_hosts,
             "active_clients": active_clients,
-            "discovered_nodes": list(api.collector._discovered_nodes.keys()) if hasattr(api.collector, '_discovered_nodes') else [],
+            "discovered_nodes": list(app_state.collector._discovered_nodes.keys()) if hasattr(app_state.collector, '_discovered_nodes') else [],
         },
         "victorialogs": {
-            "url": api.settings.victorialogs.url,
-            "has_auth": bool(api.settings.victorialogs.username),
+            "url": app_state.settings.victorialogs.url,
+            "has_auth": bool(app_state.settings.victorialogs.username),
         },
         "collector": {
-            "log_interval_seconds": api.settings.collector.log_interval_seconds,
-            "metrics_interval_seconds": api.settings.collector.metrics_interval_seconds,
-            "log_lines_per_fetch": api.settings.collector.log_lines_per_fetch,
+            "log_interval_seconds": app_state.settings.collector.log_interval_seconds,
+            "metrics_interval_seconds": app_state.settings.collector.metrics_interval_seconds,
+            "log_lines_per_fetch": app_state.settings.collector.log_lines_per_fetch,
         },
         "ai": {
-            "model": api.settings.pulsar_config.llm.model if api.settings.pulsar_config else api.settings.ai.model,
-            "url": api.settings.pulsar_config.llm.url if api.settings.pulsar_config else "",
+            "model": app_state.settings.pulsar_config.llm.model if app_state.settings.pulsar_config else app_state.settings.ai.model,
+            "url": app_state.settings.pulsar_config.llm.url if app_state.settings.pulsar_config else "",
         },
         "swarm": {
-            "manager_host": api.collector._swarm_manager_host if hasattr(api.collector, '_swarm_manager_host') else None,
-            "routing_enabled": api.collector._swarm_routing_enabled if hasattr(api.collector, '_swarm_routing_enabled') else False,
-            "autodiscover_enabled": api.collector._swarm_autodiscover_enabled if hasattr(api.collector, '_swarm_autodiscover_enabled') else False,
+            "manager_host": app_state.collector._swarm_manager_host if hasattr(app_state.collector, '_swarm_manager_host') else None,
+            "routing_enabled": app_state.collector._swarm_routing_enabled if hasattr(app_state.collector, '_swarm_routing_enabled') else False,
+            "autodiscover_enabled": app_state.collector._swarm_autodiscover_enabled if hasattr(app_state.collector, '_swarm_autodiscover_enabled') else False,
         }
     }
 
@@ -85,7 +85,7 @@ async def test_config() -> Dict[str, Any]:
     """
     results = []
 
-    for name, client in api.collector.clients.items():
+    for name, client in app_state.collector.clients.items():
         result = {
             "name": name,
             "mode": client.config.mode,

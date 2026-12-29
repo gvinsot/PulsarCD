@@ -1,10 +1,7 @@
 """Sign-in endpoints (/api/auth/*) and the login rate limiting they apply.
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
-
-Tests patch _client_address and _LOGIN_ATTEMPTS_MAX_KEYS on backend.api, so
-those are read through it as well.
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 import time
@@ -15,8 +12,8 @@ from fastapi import APIRouter, HTTPException, Request
 
 from ..auth import AUTH_SOURCE_GOOGLE, AUTH_SOURCE_LOCAL, create_token
 from ..google_auth import GoogleTokenError
-from ..auth_middleware import _user_token_epoch
-from .. import api
+from ..auth_middleware import _client_address, _user_token_epoch
+from .. import app_state
 
 logger = structlog.get_logger()
 
@@ -98,7 +95,7 @@ def _record_login_attempt(client_ip: str, username: str = "") -> None:
     for key in keys:
         bucket = _login_attempts.get(key)
         if bucket is None:
-            if len(_login_attempts) >= api._LOGIN_ATTEMPTS_MAX_KEYS:
+            if len(_login_attempts) >= _LOGIN_ATTEMPTS_MAX_KEYS:
                 # Evict the least recently used bucket rather than failing to
                 # record — never grow past the ceiling, never fail open.
                 oldest = min(_login_attempts,
@@ -125,9 +122,9 @@ async def auth_config():
     draw, which is already obvious from trying them.
     """
     return {
-        "google_enabled": bool(api.google_verifier and api.google_verifier.enabled),
-        "google_client_id": api.google_verifier.client_id if api.google_verifier else "",
-        "password_login_enabled": bool(api.user_manager and api.user_manager.enabled),
+        "google_enabled": bool(app_state.google_verifier and app_state.google_verifier.enabled),
+        "google_client_id": app_state.google_verifier.client_id if app_state.google_verifier else "",
+        "password_login_enabled": bool(app_state.user_manager and app_state.user_manager.enabled),
     }
 
 
@@ -146,7 +143,7 @@ async def auth_google(request: Request):
     relayed -- that detail belongs in the server log, not in a reply to whoever
     sent the token.
     """
-    client_ip = api._client_address(request)
+    client_ip = _client_address(request)
 
     body = await request.json()
     if not isinstance(body, dict):
@@ -155,7 +152,7 @@ async def auth_google(request: Request):
     if not isinstance(credential, str):
         raise HTTPException(status_code=400, detail="Invalid credential format")
 
-    if not api.google_verifier or not api.google_verifier.enabled:
+    if not app_state.google_verifier or not app_state.google_verifier.enabled:
         raise HTTPException(status_code=403, detail="Google sign-in is not configured")
 
     # The address is unknown until the credential is verified, so this first
@@ -166,7 +163,7 @@ async def auth_google(request: Request):
         raise HTTPException(status_code=429, detail="Too many sign-in attempts. Try again later.")
 
     try:
-        claims = await api.google_verifier.verify(credential)
+        claims = await app_state.google_verifier.verify(credential)
     except GoogleTokenError as e:
         _record_login_attempt(client_ip)
         logger.warning("Google credential rejected", client_ip=client_ip, error=str(e))
@@ -177,7 +174,7 @@ async def auth_google(request: Request):
         logger.warning("Google sign-in rate limited", email=email[:128], client_ip=client_ip)
         raise HTTPException(status_code=429, detail="Too many sign-in attempts. Try again later.")
 
-    role = api.email_allowlist.role_for(email) if api.email_allowlist else None
+    role = app_state.email_allowlist.role_for(email) if app_state.email_allowlist else None
     if role is None:
         _record_login_attempt(client_ip, email)
         # Logged in full: an address Google vouched for that is not allowed in
@@ -192,10 +189,10 @@ async def auth_google(request: Request):
     _clear_login_attempts(email, client_ip)
     token = create_token(
         email,
-        api.settings.auth.jwt_secret,
-        api.settings.auth.jwt_expiry_hours,
+        app_state.settings.auth.jwt_secret,
+        app_state.settings.auth.jwt_expiry_hours,
         role=role,
-        token_epoch=api.email_allowlist.token_epoch_for(email) or 0,
+        token_epoch=app_state.email_allowlist.token_epoch_for(email) or 0,
         auth_source=AUTH_SOURCE_GOOGLE,
     )
     logger.info("Google sign-in", email=email, role=role, client_ip=client_ip)
@@ -212,7 +209,7 @@ async def auth_login(request: Request):
     operator out of their own cluster, and it only works when
     PULSARCD_AUTH__PASSWORD provisioned an account (see user_manager).
     """
-    client_ip = api._client_address(request)
+    client_ip = _client_address(request)
 
     body = await request.json()
     if not isinstance(body, dict):
@@ -222,7 +219,7 @@ async def auth_login(request: Request):
     if not isinstance(username, str) or not isinstance(password, str):
         raise HTTPException(status_code=400, detail="Invalid credentials format")
 
-    if not api.user_manager or not api.user_manager.enabled:
+    if not app_state.user_manager or not app_state.user_manager.enabled:
         logger.warning("Password login attempted while disabled",
                        username=username[:128], client_ip=client_ip)
         raise HTTPException(
@@ -235,13 +232,13 @@ async def auth_login(request: Request):
         logger.warning("Login rate limited", username=username[:128], client_ip=client_ip)
         raise HTTPException(status_code=429, detail="Too many login attempts. Try again later.")
 
-    user = api.user_manager.authenticate(username, password)
+    user = app_state.user_manager.authenticate(username, password)
     if user:
         _clear_login_attempts(username, client_ip)
         token = create_token(
             username,
-            api.settings.auth.jwt_secret,
-            api.settings.auth.jwt_expiry_hours,
+            app_state.settings.auth.jwt_secret,
+            app_state.settings.auth.jwt_expiry_hours,
             role=user.role,
             token_epoch=_user_token_epoch(user),
             auth_source=AUTH_SOURCE_LOCAL,

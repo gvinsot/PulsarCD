@@ -11,7 +11,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import jwt
 import pytest
 
-import backend.api as api_module
+from backend import app_state, pipeline_runner
+from backend.routes import auth as auth_routes
 from backend.auth import create_token
 
 
@@ -21,10 +22,10 @@ from backend.auth import create_token
 
 def _fresh_action(action_type: str = "build", repo: str = "myrepo") -> tuple:
     """Create and register a BackgroundAction, return (action_id, action)."""
-    from backend.api import BackgroundAction
+    from backend.background_actions import BackgroundAction
     action_id = str(uuid.uuid4())[:8]
     action = BackgroundAction(action_id, action_type, repo)
-    api_module._background_actions[action_id] = action
+    app_state._background_actions[action_id] = action
     return action_id, action
 
 
@@ -76,7 +77,7 @@ class TestVictoriaLogsProbe:
         assert resp.json()["detail"] == "Admin access required"
 
     def test_probe_without_store(self, client):
-        with patch.object(api_module, "logstore", None):
+        with patch.object(app_state, "logstore", None):
             resp = client.get(self.PROBE_PATH, headers=_role_headers("admin"))
         assert resp.status_code == 200
         assert resp.json()["error"] == "Log store not configured"
@@ -84,7 +85,7 @@ class TestVictoriaLogsProbe:
     def test_probe_reports_the_round_trip(self, client):
         store = MagicMock()
         store.probe = AsyncMock(return_value={"marker": "probe-1", "write": "ok", "read": "ok", "ok": True})
-        with patch.object(api_module, "logstore", store):
+        with patch.object(app_state, "logstore", store):
             resp = client.get(self.PROBE_PATH, headers=_role_headers("admin"))
         assert resp.status_code == 200
         assert resp.json()["ok"] is True
@@ -93,7 +94,7 @@ class TestVictoriaLogsProbe:
         store = MagicMock()
         store.status = AsyncMock(return_value={"url": "http://victorialogs:9428", "reachable": True,
                                                "kinds": [{"kind": "log", "records_24h": 12}]})
-        with patch.object(api_module, "logstore", store):
+        with patch.object(app_state, "logstore", store):
             resp = client.get("/api/admin/victorialogs-status", headers=_role_headers("admin"))
         assert resp.status_code == 200
         assert resp.json()["kinds"] == [{"kind": "log", "records_24h": 12}]
@@ -119,8 +120,8 @@ class TestSignInConfig:
     def test_config_carries_no_secret(self, client):
         """It is served to anyone who can reach the port."""
         body = client.get("/api/auth/config").text
-        assert api_module.settings.auth.jwt_secret not in body
-        assert api_module.settings.auth.agent_key not in body
+        assert app_state.settings.auth.jwt_secret not in body
+        assert app_state.settings.auth.agent_key not in body
         assert "password" not in body.replace("password_login_enabled", "")
 
 
@@ -148,47 +149,47 @@ class TestGoogleSignIn:
     """A verified Google identity plus an allowlist entry, or nothing."""
 
     def test_an_allowed_address_gets_a_token(self, client, clean_login_attempts):
-        with patch.object(api_module, "google_verifier", _verifier()):
+        with patch.object(app_state, "google_verifier", _verifier()):
             resp = client.post("/api/auth/google", json={"credential": "any"})
         assert resp.status_code == 200
         data = resp.json()
         assert data["email"] == "boss@example.com"
         assert data["role"] == "admin"
-        payload = jwt.decode(data["token"], api_module.settings.auth.jwt_secret,
+        payload = jwt.decode(data["token"], app_state.settings.auth.jwt_secret,
                              algorithms=["HS256"])
         assert payload["sub"] == "boss@example.com"
         assert payload["role"] == "admin"
         assert payload["auth"] == "google"
 
     def test_the_token_works_on_the_api(self, client, clean_login_attempts):
-        with patch.object(api_module, "google_verifier", _verifier()):
+        with patch.object(app_state, "google_verifier", _verifier()):
             token = client.post("/api/auth/google", json={"credential": "any"}).json()["token"]
         resp = client.get("/api/containers", headers={"Authorization": f"Bearer {token}"})
         assert resp.status_code == 200
 
     def test_a_viewer_address_gets_the_viewer_role(self, client, clean_login_attempts):
         verifier = _verifier(_google_claims(email="watcher@example.com"))
-        with patch.object(api_module, "google_verifier", verifier):
+        with patch.object(app_state, "google_verifier", verifier):
             resp = client.post("/api/auth/google", json={"credential": "any"})
         assert resp.json()["role"] == "viewer"
 
     def test_an_address_outside_the_allowlist_is_refused(self, client, clean_login_attempts):
         """Having a Google account is not an access rule."""
         verifier = _verifier(_google_claims(email="stranger@example.com"))
-        with patch.object(api_module, "google_verifier", verifier):
+        with patch.object(app_state, "google_verifier", verifier):
             resp = client.post("/api/auth/google", json={"credential": "any"})
         assert resp.status_code == 403
         assert "not authorised" in resp.json()["detail"]
 
     def test_a_rejected_credential_is_a_401(self, client, clean_login_attempts):
-        with patch.object(api_module, "google_verifier", _verifier(error="bad signature")):
+        with patch.object(app_state, "google_verifier", _verifier(error="bad signature")):
             resp = client.post("/api/auth/google", json={"credential": "forged"})
         assert resp.status_code == 401
         assert resp.json()["detail"] == "Google sign-in failed"
 
     def test_the_failure_reason_does_not_leak(self, client, clean_login_attempts):
         """Why Google said no is an operator detail, not a caller's."""
-        with patch.object(api_module, "google_verifier",
+        with patch.object(app_state, "google_verifier",
                           _verifier(error="audience mismatch: other-client-id")):
             resp = client.post("/api/auth/google", json={"credential": "forged"})
         assert "other-client-id" not in resp.text
@@ -197,19 +198,19 @@ class TestGoogleSignIn:
                                                               clean_login_attempts):
         disabled = MagicMock()
         disabled.enabled = False
-        with patch.object(api_module, "google_verifier", disabled):
+        with patch.object(app_state, "google_verifier", disabled):
             resp = client.post("/api/auth/google", json={"credential": "any"})
         assert resp.status_code == 403
 
     def test_a_non_string_credential_is_refused(self, client, clean_login_attempts):
-        with patch.object(api_module, "google_verifier", _verifier()):
+        with patch.object(app_state, "google_verifier", _verifier()):
             resp = client.post("/api/auth/google", json={"credential": {"a": 1}})
         assert resp.status_code == 400
 
     def test_the_address_is_not_taken_from_the_request(self, client, clean_login_attempts):
         """Only the verified claims decide who signed in."""
         verifier = _verifier(_google_claims(email="watcher@example.com"))
-        with patch.object(api_module, "google_verifier", verifier):
+        with patch.object(app_state, "google_verifier", verifier):
             resp = client.post("/api/auth/google",
                                json={"credential": "any", "email": "boss@example.com",
                                      "role": "admin"})
@@ -218,30 +219,30 @@ class TestGoogleSignIn:
 
     def test_repeated_failures_are_rate_limited(self, client, clean_login_attempts):
         """The endpoint is unauthenticated and does public-key work per call."""
-        with patch.object(api_module, "google_verifier", _verifier(error="nope")):
-            for _ in range(api_module._LOGIN_MAX_ATTEMPTS_PER_CLIENT):
+        with patch.object(app_state, "google_verifier", _verifier(error="nope")):
+            for _ in range(auth_routes._LOGIN_MAX_ATTEMPTS_PER_CLIENT):
                 client.post("/api/auth/google", json={"credential": "forged"})
             resp = client.post("/api/auth/google", json={"credential": "forged"})
         assert resp.status_code == 429
 
     def test_a_revoked_address_cannot_use_its_token(self, client, clean_login_attempts):
         """Removing an address from the allowlist cuts the session it opened."""
-        with patch.object(api_module, "google_verifier", _verifier()):
+        with patch.object(app_state, "google_verifier", _verifier()):
             token = client.post("/api/auth/google", json={"credential": "any"}).json()["token"]
         gone = MagicMock()
         gone.token_epoch_for = MagicMock(return_value=None)
-        with patch.object(api_module, "email_allowlist", gone):
+        with patch.object(app_state, "email_allowlist", gone):
             resp = client.get("/api/containers", headers={"Authorization": f"Bearer {token}"})
         assert resp.status_code == 401
         assert resp.json()["detail"] == "Token has been revoked"
 
     def test_a_google_token_is_not_resolved_against_local_accounts(self, client):
         """The two namespaces are separate; the `auth` claim picks the store."""
-        token = create_token("testuser", api_module.settings.auth.jwt_secret, 1,
+        token = create_token("testuser", app_state.settings.auth.jwt_secret, 1,
                              role="admin", token_epoch=0, auth_source="google")
         gone = MagicMock()
         gone.token_epoch_for = MagicMock(return_value=None)
-        with patch.object(api_module, "email_allowlist", gone):
+        with patch.object(app_state, "email_allowlist", gone):
             resp = client.get("/api/containers", headers={"Authorization": f"Bearer {token}"})
         assert resp.status_code == 401
 
@@ -268,7 +269,7 @@ class TestAdminAllowlistApi:
         allowlist = MagicMock()
         allowlist.add = AsyncMock(return_value={"email": "new@example.com",
                                                 "role": "viewer", "managed": False})
-        with patch.object(api_module, "email_allowlist", allowlist):
+        with patch.object(app_state, "email_allowlist", allowlist):
             resp = client.post("/api/admin/users", headers=auth_headers,
                                json={"email": "new@example.com", "role": "viewer"})
         assert resp.status_code == 200
@@ -282,7 +283,7 @@ class TestAdminAllowlistApi:
     def test_a_rejected_address_becomes_a_400(self, client, auth_headers):
         allowlist = MagicMock()
         allowlist.add = AsyncMock(side_effect=ValueError("'x' is not a valid email address"))
-        with patch.object(api_module, "email_allowlist", allowlist):
+        with patch.object(app_state, "email_allowlist", allowlist):
             resp = client.post("/api/admin/users", headers=auth_headers,
                                json={"email": "x", "role": "viewer"})
         assert resp.status_code == 400
@@ -292,7 +293,7 @@ class TestAdminAllowlistApi:
         allowlist = MagicMock()
         allowlist.set_role = AsyncMock(return_value={"email": "watcher@example.com",
                                                      "role": "admin", "managed": False})
-        with patch.object(api_module, "email_allowlist", allowlist):
+        with patch.object(app_state, "email_allowlist", allowlist):
             resp = client.put("/api/admin/users/watcher@example.com",
                               headers=auth_headers, json={"role": "admin"})
         assert resp.status_code == 200
@@ -306,7 +307,7 @@ class TestAdminAllowlistApi:
     def test_removing_an_address(self, client, auth_headers):
         allowlist = MagicMock()
         allowlist.remove = AsyncMock(return_value=True)
-        with patch.object(api_module, "email_allowlist", allowlist):
+        with patch.object(app_state, "email_allowlist", allowlist):
             resp = client.delete("/api/admin/users/watcher@example.com",
                                  headers=auth_headers)
         assert resp.status_code == 200
@@ -315,7 +316,7 @@ class TestAdminAllowlistApi:
     def test_a_refused_removal_becomes_a_400(self, client, auth_headers):
         allowlist = MagicMock()
         allowlist.remove = AsyncMock(side_effect=ValueError("Cannot remove the last administrator"))
-        with patch.object(api_module, "email_allowlist", allowlist):
+        with patch.object(app_state, "email_allowlist", allowlist):
             resp = client.delete("/api/admin/users/boss@example.com", headers=auth_headers)
         assert resp.status_code == 400
 
@@ -350,14 +351,14 @@ class TestAuth:
     def test_login_carries_the_local_auth_source(self, client):
         token = client.post("/api/auth/login",
                             json={"username": "testuser", "password": "testpass"}).json()["token"]
-        payload = jwt.decode(token, api_module.settings.auth.jwt_secret, algorithms=["HS256"])
+        payload = jwt.decode(token, app_state.settings.auth.jwt_secret, algorithms=["HS256"])
         assert payload["auth"] == "local"
 
     def test_password_login_is_refused_when_no_account_is_provisioned(self, client):
         """PULSARCD_AUTH__PASSWORD unset means there is nothing to guess."""
         disabled = MagicMock()
         disabled.enabled = False
-        with patch.object(api_module, "user_manager", disabled):
+        with patch.object(app_state, "user_manager", disabled):
             resp = client.post("/api/auth/login",
                                json={"username": "admin", "password": "anything-at-all"})
         assert resp.status_code == 403
@@ -550,25 +551,25 @@ class TestPipelineHelpers:
 
     def test_get_swarm_manager_host_none_when_no_hosts(self, client):
         # client fixture ensures settings is initialised via test lifespan
-        original = api_module.settings.hosts
-        api_module.settings.hosts = []
+        original = app_state.settings.hosts
+        app_state.settings.hosts = []
         try:
-            result = api_module._get_swarm_manager_host()
+            result = pipeline_runner._get_swarm_manager_host()
             assert result is None
         finally:
-            api_module.settings.hosts = original
+            app_state.settings.hosts = original
 
     def test_get_swarm_manager_host_finds_manager(self, client):
         mock_host = MagicMock()
         mock_host.swarm_manager = True
         mock_host.name = "manager-node"
-        original = api_module.settings.hosts
-        api_module.settings.hosts = [mock_host]
+        original = app_state.settings.hosts
+        app_state.settings.hosts = [mock_host]
         try:
-            result = api_module._get_swarm_manager_host()
+            result = pipeline_runner._get_swarm_manager_host()
             assert result == "manager-node"
         finally:
-            api_module.settings.hosts = original
+            app_state.settings.hosts = original
 
 
 # ---------------------------------------------------------------------------
@@ -593,28 +594,28 @@ class TestConfig:
 
 class TestBackgroundAction:
     def test_initial_status(self):
-        from backend.api import BackgroundAction
+        from backend.background_actions import BackgroundAction
         action = BackgroundAction("test-id", "build", "myrepo")
         assert action.status == "running"
         assert action.output_lines == []
         assert action.result is None
 
     def test_append_output(self):
-        from backend.api import BackgroundAction
+        from backend.background_actions import BackgroundAction
         action = BackgroundAction("test-id", "build", "myrepo")
         action.append_output("hello")
         action.append_output("world")
         assert action.get_output() == "hello\nworld"
 
     def test_status_setter_triggers_event(self):
-        from backend.api import BackgroundAction
+        from backend.background_actions import BackgroundAction
         action = BackgroundAction("test-id", "build", "myrepo")
         assert not action.new_line_event.is_set()
         action.status = "completed"
         assert action.new_line_event.is_set()
 
     def test_cancel_event_initially_unset(self):
-        from backend.api import BackgroundAction
+        from backend.background_actions import BackgroundAction
         action = BackgroundAction("test-id", "build", "myrepo")
         assert not action.cancel_event.is_set()
 
@@ -625,7 +626,7 @@ class TestBackgroundAction:
 
 def _role_headers(role: str, username: str = "roletest") -> dict:
     """Build an Authorization header for a token carrying the given role."""
-    token = create_token(username, api_module.settings.auth.jwt_secret, 1, role=role)
+    token = create_token(username, app_state.settings.auth.jwt_secret, 1, role=role)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -723,7 +724,7 @@ def _agent_headers(key: str = "test-agent-key") -> dict:
 @pytest.fixture
 def per_agent_keys():
     """Configure per-agent keys for the duration of a test."""
-    auth = api_module.settings.auth
+    auth = app_state.settings.auth
     previous = auth.agent_keys
     auth.agent_keys = {"agent-a": "key-a", "agent-b": "key-b"}
     yield auth.agent_keys
@@ -844,7 +845,7 @@ class _RecordingQueue:
 @pytest.fixture
 def recording_queue(monkeypatch):
     queue = _RecordingQueue()
-    monkeypatch.setattr(api_module, "actions_queue", queue)
+    monkeypatch.setattr(app_state, "actions_queue", queue)
     return queue
 
 
@@ -909,16 +910,16 @@ GOOD_CREDENTIALS = {"username": "testuser", "password": "testpass"}
 @pytest.fixture
 def clean_login_attempts():
     """Isolate a test from the module-level rate-limit buckets."""
-    api_module._login_attempts.clear()
-    yield api_module._login_attempts
-    api_module._login_attempts.clear()
+    auth_routes._login_attempts.clear()
+    yield auth_routes._login_attempts
+    auth_routes._login_attempts.clear()
 
 
 class TestLoginRateLimiting:
     """Failures are counted per account, with a much higher per-address cap."""
 
     def test_account_locks_after_max_attempts(self, client, clean_login_attempts):
-        for _ in range(api_module._LOGIN_MAX_ATTEMPTS):
+        for _ in range(auth_routes._LOGIN_MAX_ATTEMPTS):
             resp = client.post(LOGIN_PATH, json={"username": "testuser", "password": "wrong"})
             assert resp.status_code == 401
         # Even the right password is refused while the account bucket is full
@@ -927,7 +928,7 @@ class TestLoginRateLimiting:
 
     def test_locking_one_account_does_not_lock_the_others(self, client, clean_login_attempts):
         """Behind a proxy every request shares one address: no global lockout."""
-        for _ in range(api_module._LOGIN_MAX_ATTEMPTS + 2):
+        for _ in range(auth_routes._LOGIN_MAX_ATTEMPTS + 2):
             client.post(LOGIN_PATH, json={"username": "victim", "password": "wrong"})
         resp = client.post(LOGIN_PATH, json=GOOD_CREDENTIALS)
         assert resp.status_code == 200
@@ -942,7 +943,7 @@ class TestLoginRateLimiting:
         before it was even checked, so the counter could never be cleared.
         """
         monkeypatch.setenv("PULSARCD_TRUST_PROXY_HEADERS", "true")
-        for _ in range(api_module._LOGIN_MAX_ATTEMPTS + 3):
+        for _ in range(auth_routes._LOGIN_MAX_ATTEMPTS + 3):
             resp = client.post(LOGIN_PATH,
                                json={"username": "testuser", "password": "wrong"},
                                headers={"X-Forwarded-For": "10.0.0.1"})
@@ -958,23 +959,23 @@ class TestLoginRateLimiting:
 
     def test_client_address_ceiling_stops_an_account_sweep(self, client, clean_login_attempts):
         """One source trying many accounts still hits the global cap."""
-        for i in range(api_module._LOGIN_MAX_ATTEMPTS_PER_CLIENT):
+        for i in range(auth_routes._LOGIN_MAX_ATTEMPTS_PER_CLIENT):
             client.post(LOGIN_PATH, json={"username": f"sweep{i}", "password": "wrong"})
         resp = client.post(LOGIN_PATH, json=GOOD_CREDENTIALS)
         assert resp.status_code == 429
 
     def test_successful_login_clears_the_account_bucket(self, client, clean_login_attempts):
-        for _ in range(api_module._LOGIN_MAX_ATTEMPTS - 1):
+        for _ in range(auth_routes._LOGIN_MAX_ATTEMPTS - 1):
             client.post(LOGIN_PATH, json={"username": "testuser", "password": "wrong"})
         assert client.post(LOGIN_PATH, json=GOOD_CREDENTIALS).status_code == 200
-        for _ in range(api_module._LOGIN_MAX_ATTEMPTS - 1):
+        for _ in range(auth_routes._LOGIN_MAX_ATTEMPTS - 1):
             client.post(LOGIN_PATH, json={"username": "testuser", "password": "wrong"})
         assert client.post(LOGIN_PATH, json=GOOD_CREDENTIALS).status_code == 200
 
     def test_forwarded_for_is_ignored_by_default(self, client, clean_login_attempts, monkeypatch):
         """The header is spoofable: it must not create per-client budgets."""
         monkeypatch.delenv("PULSARCD_TRUST_PROXY_HEADERS", raising=False)
-        for i in range(api_module._LOGIN_MAX_ATTEMPTS_PER_CLIENT):
+        for i in range(auth_routes._LOGIN_MAX_ATTEMPTS_PER_CLIENT):
             client.post(
                 LOGIN_PATH,
                 json={"username": f"sweep{i}", "password": "wrong"},
@@ -987,7 +988,7 @@ class TestLoginRateLimiting:
 
     def test_forwarded_for_is_used_when_trusted(self, client, clean_login_attempts, monkeypatch):
         monkeypatch.setenv("PULSARCD_TRUST_PROXY_HEADERS", "true")
-        for i in range(api_module._LOGIN_MAX_ATTEMPTS_PER_CLIENT):
+        for i in range(auth_routes._LOGIN_MAX_ATTEMPTS_PER_CLIENT):
             client.post(
                 LOGIN_PATH,
                 json={"username": f"sweep{i}", "password": "wrong"},
@@ -1000,7 +1001,7 @@ class TestLoginRateLimiting:
         assert resp.status_code == 200
 
     def test_expired_buckets_are_purged(self, client, clean_login_attempts):
-        stale = time.time() - api_module._LOGIN_WINDOW_SECONDS - 1
+        stale = time.time() - auth_routes._LOGIN_WINDOW_SECONDS - 1
         clean_login_attempts["ip:203.0.113.9"] = [stale]
         clean_login_attempts["user:ghost"] = [stale]
         client.post(LOGIN_PATH, json={"username": "testuser", "password": "wrong"})
@@ -1008,9 +1009,9 @@ class TestLoginRateLimiting:
         assert "user:ghost" not in clean_login_attempts
 
     def test_bucket_count_stays_bounded(self, client, clean_login_attempts, monkeypatch):
-        monkeypatch.setattr(api_module, "_LOGIN_ATTEMPTS_MAX_KEYS", 8)
+        monkeypatch.setattr(auth_routes, "_LOGIN_ATTEMPTS_MAX_KEYS", 8)
         for i in range(40):
-            api_module._record_login_attempt(f"10.1.0.{i}", f"user{i}")
+            auth_routes._record_login_attempt(f"10.1.0.{i}", f"user{i}")
         assert len(clean_login_attempts) <= 8
 
     def test_non_string_credentials_are_rejected(self, client, clean_login_attempts):
@@ -1030,7 +1031,7 @@ def _epoch_user_manager(epoch):
 
 
 def _token(username="bob", role="admin", epoch=0, claims=None):
-    secret = api_module.settings.auth.jwt_secret
+    secret = app_state.settings.auth.jwt_secret
     if claims is not None:
         return jwt.encode(claims, secret, algorithm="HS256")
     return create_token(username, secret, 1, role=role, token_epoch=epoch)
@@ -1041,20 +1042,20 @@ class TestTokenRevocation:
 
     def test_stale_epoch_is_rejected(self, client):
         headers = {"Authorization": f"Bearer {_token(epoch=4999)}"}
-        with patch.object(api_module, "user_manager", _epoch_user_manager(5000)):
+        with patch.object(app_state, "user_manager", _epoch_user_manager(5000)):
             resp = client.get("/api/containers", headers=headers)
         assert resp.status_code == 401
         assert resp.json()["detail"] == "Token has been revoked"
 
     def test_current_epoch_is_accepted(self, client):
         headers = {"Authorization": f"Bearer {_token(epoch=5000)}"}
-        with patch.object(api_module, "user_manager", _epoch_user_manager(5000)):
+        with patch.object(app_state, "user_manager", _epoch_user_manager(5000)):
             resp = client.get("/api/containers", headers=headers)
         assert resp.status_code == 200
 
     def test_deleted_user_token_is_rejected(self, client):
         headers = {"Authorization": f"Bearer {_token(epoch=5000)}"}
-        with patch.object(api_module, "user_manager", _epoch_user_manager(None)):
+        with patch.object(app_state, "user_manager", _epoch_user_manager(None)):
             resp = client.get("/api/containers", headers=headers)
         assert resp.status_code == 401
         assert resp.json()["detail"] == "Token has been revoked"
@@ -1067,7 +1068,7 @@ class TestTokenRevocation:
             "sub": "bob", "role": "admin",
             "iat": now, "exp": now + timedelta(hours=1),
         })
-        with patch.object(api_module, "user_manager", _epoch_user_manager(0)):
+        with patch.object(app_state, "user_manager", _epoch_user_manager(0)):
             resp = client.get("/api/containers", headers={"Authorization": f"Bearer {legacy}"})
         assert resp.status_code == 200
 
@@ -1077,7 +1078,7 @@ class TestTokenRevocation:
             "sub": "bob", "role": "admin",
             "iat": now, "exp": now + timedelta(hours=1),
         })
-        with patch.object(api_module, "user_manager", _epoch_user_manager(1)):
+        with patch.object(app_state, "user_manager", _epoch_user_manager(1)):
             resp = client.get("/api/containers", headers={"Authorization": f"Bearer {legacy}"})
         assert resp.status_code == 401
 
@@ -1085,7 +1086,7 @@ class TestTokenRevocation:
         broken = MagicMock()
         broken.token_epoch_for = MagicMock(side_effect=OSError("users.json unreadable"))
         headers = {"Authorization": f"Bearer {_token(epoch=1)}"}
-        with patch.object(api_module, "user_manager", broken):
+        with patch.object(app_state, "user_manager", broken):
             resp = client.get("/api/containers", headers=headers)
         assert resp.status_code == 200
 
@@ -1095,10 +1096,10 @@ class TestTokenRevocation:
         user = SimpleNamespace(username="testuser", role="admin", token_epoch=1234)
         um = MagicMock()
         um.authenticate = lambda u, p: user if (u, p) == ("testuser", "testpass") else None
-        with patch.object(api_module, "user_manager", um):
+        with patch.object(app_state, "user_manager", um):
             resp = client.post(LOGIN_PATH, json=GOOD_CREDENTIALS)
         assert resp.status_code == 200
-        payload = jwt.decode(resp.json()["token"], api_module.settings.auth.jwt_secret,
+        payload = jwt.decode(resp.json()["token"], app_state.settings.auth.jwt_secret,
                              algorithms=["HS256"])
         assert payload["epoch"] == 1234
 
@@ -1378,7 +1379,7 @@ class TestSecurityHeaders:
 
     def test_csp_omits_google_when_sign_in_is_not_configured(self, client):
         """An unused allowance is still an allowance."""
-        with patch.object(api_module, "google_verifier", None):
+        with patch.object(app_state, "google_verifier", None):
             csp = client.get("/api/health").headers["Content-Security-Policy"]
         assert "accounts.google.com" not in csp
 
@@ -1453,14 +1454,14 @@ class TestPreviewFeatureToggle:
     """The Stacks view only carries the preview section while the feature is on."""
 
     def test_enabled_page_has_the_preview_section(self, client, monkeypatch):
-        monkeypatch.setattr(api_module.settings.previews, "enabled", True)
+        monkeypatch.setattr(app_state.settings.previews, "enabled", True)
         html = client.get("/").text
         for marker in _PREVIEW_MARKUP:
             assert marker in html
         assert 'id="stacks-list"' in html
 
     def test_disabled_page_has_no_trace_of_previews(self, client, monkeypatch):
-        monkeypatch.setattr(api_module.settings.previews, "enabled", False)
+        monkeypatch.setattr(app_state.settings.previews, "enabled", False)
         resp = client.get("/")
         assert resp.status_code == 200
         for marker in _PREVIEW_MARKUP:
@@ -1563,7 +1564,7 @@ class TestSearchLogsServiceFilter:
                 recorded["query"] = query
                 return LogSearchResult(total=0, hits=[], aggregations={})
 
-        with patch.object(api_module, "logstore", _Store()):
+        with patch.object(app_state, "logstore", _Store()):
             await mcp_server.search_logs(
                 compose_services="agent, swarm-manager", size=0, last_hours=1
             )
@@ -1601,7 +1602,7 @@ class TestSearchLogsServiceFilter:
         start, end = now - timedelta(hours=3), now
         args = {k: v.format(start=start, end=end) if isinstance(v, str) else v for k, v in window.items()}
         try:
-            with patch.object(api_module, "logstore", store):
+            with patch.object(app_state, "logstore", store):
                 result = json.loads(await mcp_server.search_logs(logsql="* | stats count() as n", **args))
         finally:
             await store.close()
@@ -1616,7 +1617,7 @@ class TestSearchLogsServiceFilter:
             from backend import mcp_server
         except Exception:
             pytest.skip("MCP support not installed in this environment")
-        with patch.object(api_module, "logstore", object()):
+        with patch.object(app_state, "logstore", object()):
             result = json.loads(await mcp_server.search_logs(logsql="*", start_time="yesterday"))
         assert result["error"].startswith("Invalid start_time / end_time")
 

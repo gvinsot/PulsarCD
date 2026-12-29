@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import backend.api as api_module
+from backend import app_state
 
 
 # ---------------------------------------------------------------------------
@@ -70,12 +71,12 @@ def boom_client():
 
     @asynccontextmanager
     async def _test_lifespan(app):
-        api_module.settings = mock_settings
-        api_module.logstore = mock_store
-        api_module.collector = mock_col
-        api_module.github_service = mock_gh
-        api_module.error_detector = None
-        api_module.user_manager = mock_um
+        app_state.settings = mock_settings
+        app_state.logstore = mock_store
+        app_state.collector = mock_col
+        app_state.github_service = mock_gh
+        app_state.error_detector = None
+        app_state.user_manager = mock_um
         yield
 
     api_module.app.router.lifespan_context = _test_lifespan
@@ -101,7 +102,7 @@ def auth_headers(boom_client):
 class TestProductionMode:
     def test_prod_hides_stack(self, boom_client, auth_headers, monkeypatch):
         # Force production: debug=False + neutral env
-        api_module.settings.debug = False
+        app_state.settings.debug = False
         for var in ("PULSARCD_ENV", "ENVIRONMENT", "ENV", "PYTHON_ENV", "NODE_ENV"):
             monkeypatch.delenv(var, raising=False)
         monkeypatch.setenv("NODE_ENV", "production")
@@ -123,7 +124,7 @@ class TestProductionMode:
         assert resp.headers.get("X-Request-ID") == body["request_id"]
 
     def test_prod_value_error_returns_400(self, boom_client, auth_headers, monkeypatch):
-        api_module.settings.debug = False
+        app_state.settings.debug = False
         monkeypatch.setenv("NODE_ENV", "production")
 
         resp = boom_client.get("/api/_boom/value", headers=auth_headers)
@@ -135,14 +136,14 @@ class TestProductionMode:
         assert "request_id" in body
 
     def test_prod_keyerror_returns_404(self, boom_client, auth_headers, monkeypatch):
-        api_module.settings.debug = False
+        app_state.settings.debug = False
         monkeypatch.setenv("NODE_ENV", "production")
 
         resp = boom_client.get("/api/_boom/keyerror", headers=auth_headers)
         assert resp.status_code == 404
 
     def test_prod_permission_returns_403(self, boom_client, auth_headers, monkeypatch):
-        api_module.settings.debug = False
+        app_state.settings.debug = False
         monkeypatch.setenv("NODE_ENV", "production")
 
         resp = boom_client.get("/api/_boom/permission", headers=auth_headers)
@@ -156,7 +157,7 @@ class TestProductionMode:
 class TestDevelopmentMode:
     def test_dev_exposes_stack(self, boom_client, auth_headers, monkeypatch):
         # debug=True forces dev mode regardless of NODE_ENV
-        api_module.settings.debug = True
+        app_state.settings.debug = True
         monkeypatch.setenv("NODE_ENV", "production")
 
         resp = boom_client.get("/api/_boom/runtime", headers=auth_headers)
@@ -170,10 +171,10 @@ class TestDevelopmentMode:
         assert "request_id" in body
 
         # cleanup
-        api_module.settings.debug = False
+        app_state.settings.debug = False
 
     def test_dev_via_node_env(self, boom_client, auth_headers, monkeypatch):
-        api_module.settings.debug = False
+        app_state.settings.debug = False
         monkeypatch.delenv("PULSARCD_ENV", raising=False)
         monkeypatch.delenv("ENVIRONMENT", raising=False)
         monkeypatch.setenv("NODE_ENV", "development")
@@ -192,7 +193,7 @@ class TestDevelopmentMode:
 
 class TestDefaultIsProduction:
     def test_no_env_defaults_to_production(self, boom_client, auth_headers, monkeypatch):
-        api_module.settings.debug = False
+        app_state.settings.debug = False
         for var in ("PULSARCD_ENV", "ENVIRONMENT", "ENV", "PYTHON_ENV", "NODE_ENV"):
             monkeypatch.delenv(var, raising=False)
 

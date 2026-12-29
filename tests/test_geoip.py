@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-import backend.api as api_module
+from backend import app_state
 from backend.geoip import GeoIP
 from backend.routes import security as security_routes
 from scripts import fetch_geolite2 as fetch
@@ -145,7 +145,7 @@ class TestSecurityApi:
         monkeypatch.setattr(security_routes, "geoip", GeoIP(DATABASE))
 
     def _get(self, client, headers, method, payload, url):
-        with patch.object(api_module.logstore, method, AsyncMock(return_value=payload)):
+        with patch.object(app_state.logstore, method, AsyncMock(return_value=payload)):
             resp = client.get(url, headers=headers)
         assert resp.status_code == 200
         return resp.json()

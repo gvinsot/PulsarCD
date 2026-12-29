@@ -4,8 +4,8 @@ Starred repositories, branches, tags, activity and diffs, stack .env files,
 deployed tags and build detection under /api/stacks/, plus
 GET /api/github/check-access.
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 import asyncio
@@ -15,7 +15,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from ..github_service import StackDeployer
-from .. import api
+from .. import app_state, pipeline_runner
 
 logger = structlog.get_logger()
 
@@ -25,15 +25,15 @@ router = APIRouter()
 @router.get("/api/github/check-access")
 async def check_github_access():
     """Diagnostic: test GitHub API access for all starred repos."""
-    if not api.github_service or not api.github_service.config.token:
+    if not app_state.github_service or not app_state.github_service.config.token:
         return {"error": "GitHub token not configured"}
 
-    repos = await api.github_service.get_starred_repos()
+    repos = await app_state.github_service.get_starred_repos()
     if not repos:
         return {"error": "No starred repos found (or token has no access)"}
 
     results = []
-    session = await api.github_service._get_session()
+    session = await app_state.github_service._get_session()
 
     async def check_repo(repo):
         owner = repo["owner"]
@@ -70,8 +70,8 @@ async def check_github_access():
 async def get_stacks_status():
     """Get GitHub integration status."""
     return {
-        "configured": api.github_service.is_configured(),
-        "username": api.settings.github.username,
+        "configured": app_state.github_service.is_configured(),
+        "username": app_state.settings.github.username,
     }
 
 
@@ -81,10 +81,10 @@ async def test_github_permissions(owner: str, repo: str):
 
     Returns detailed diagnostics about what the token can and cannot access.
     """
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
-    session = await api.github_service._get_session()
+    session = await app_state.github_service._get_session()
     results = {}
 
     # Test 1: Can we access the repo at all?
@@ -147,20 +147,20 @@ async def test_github_permissions(owner: str, repo: str):
 @router.get("/api/stacks/repos")
 async def get_starred_repos():
     """Get list of starred GitHub repositories."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
     
-    repos = await api.github_service.get_starred_repos()
+    repos = await app_state.github_service.get_starred_repos()
     return {"repos": repos, "count": len(repos)}
 
 
 @router.get("/api/stacks/{owner}/{repo}/branches")
 async def get_repo_branches(owner: str, repo: str):
     """Get list of branches for a repository."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
     
-    branches = await api.github_service.get_repo_branches(owner, repo)
+    branches = await app_state.github_service.get_repo_branches(owner, repo)
     return {"branches": branches, "count": len(branches)}
 
 
@@ -171,10 +171,10 @@ async def get_repo_tags(
     limit: int = Query(default=10, ge=1, le=100, description="Maximum number of tags to return"),
 ):
     """Get list of tags for a repository."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
     
-    tags_data = await api.github_service.get_repo_tags(owner, repo, limit)
+    tags_data = await app_state.github_service.get_repo_tags(owner, repo, limit)
     return tags_data
 
 
@@ -186,10 +186,10 @@ async def get_untagged_commits(
     branch: str = Query(default=None, description="Branch name (defaults to repo default branch)"),
 ):
     """Get recent commits that don't have a tag (not yet built/deployed)."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
-    return await api.github_service.get_untagged_commits(owner, repo, limit, branch=branch)
+    return await app_state.github_service.get_untagged_commits(owner, repo, limit, branch=branch)
 
 
 @router.get("/api/stacks/{owner}/{repo}/activity")
@@ -199,12 +199,12 @@ async def get_repo_activity(
     per_page: int = Query(default=30, ge=1, le=100, description="Commits per branch"),
 ):
     """Get activity data (commits from all branches, tags) for a repository."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
     # Quick access check: verify we can reach the repo at all
     # This catches token issues early and gives clear error messages
-    session = await api.github_service._get_session()
+    session = await app_state.github_service._get_session()
     try:
         async with session.get(f"https://api.github.com/repos/{owner}/{repo}") as check_resp:
             if check_resp.status == 401:
@@ -235,8 +235,8 @@ async def get_repo_activity(
 
     # Fetch branches and tags first
     branches, tags_data = await asyncio.gather(
-        api.github_service.get_repo_branches(owner, repo),
-        api.github_service.get_repo_tags(owner, repo, limit=50),
+        app_state.github_service.get_repo_branches(owner, repo),
+        app_state.github_service.get_repo_tags(owner, repo, limit=50),
     )
 
     branches_were_empty = not branches
@@ -245,14 +245,14 @@ async def get_repo_activity(
     # If branches list is empty (permissions issue, rate limit), fall back to default branch
     if branches:
         commit_tasks = [
-            api.github_service.get_repo_commits(owner, repo, branch=b["name"], per_page=per_page)
+            app_state.github_service.get_repo_commits(owner, repo, branch=b["name"], per_page=per_page)
             for b in branches
         ]
     else:
         # Fallback: fetch commits without specifying a branch (uses repo default)
         logger.warning("No branches available, falling back to default branch commits", repo=f"{owner}/{repo}")
         commit_tasks = [
-            api.github_service.get_repo_commits(owner, repo, per_page=per_page)
+            app_state.github_service.get_repo_commits(owner, repo, per_page=per_page)
         ]
         # Create a synthetic branch entry for the fallback
         branches = [{"name": tags_data.get("default_branch", repo_default_branch), "sha": "", "protected": False}]
@@ -314,10 +314,10 @@ async def get_repo_activity(
 @router.get("/api/stacks/{owner}/{repo}/commits/{sha}/diff")
 async def get_commit_diff(owner: str, repo: str, sha: str):
     """Get the diff for a specific commit."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
-    return await api.github_service.get_commit_diff(owner, repo, sha)
+    return await app_state.github_service.get_commit_diff(owner, repo, sha)
 
 
 # env=prod is devops/.env; env=qa is devops/.env.qa, whose variables override
@@ -329,10 +329,10 @@ _ENV_QUERY = Query("prod", pattern="^(prod|qa|build)$")
 @router.get("/api/stacks/{repo_name}/env")
 async def get_stack_env(repo_name: str, env: str = _ENV_QUERY):
     """Get the .env (or .env.qa, .env.build) file content for a stack."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
-    deployer = StackDeployer(api.settings.github, None)
+    deployer = StackDeployer(app_state.settings.github, None)
     success, result = await deployer.get_env_file_details(repo_name, env=env)
 
     if not success or not isinstance(result, dict):
@@ -344,13 +344,13 @@ async def get_stack_env(repo_name: str, env: str = _ENV_QUERY):
 @router.put("/api/stacks/{repo_name}/env")
 async def save_stack_env(repo_name: str, request: Request, env: str = _ENV_QUERY):
     """Save the .env (or .env.qa, .env.build) file content for a stack."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
     body = await request.json()
     content = body.get("content", "")
 
-    deployer = StackDeployer(api.settings.github, None)
+    deployer = StackDeployer(app_state.settings.github, None)
     success, message = await deployer.save_env_file(
         repo_name, content, actor=getattr(request.state, "user", "operator"), env=env)
 
@@ -367,10 +367,10 @@ _SECRET_ENV_QUERY = Query("prod", pattern="^(prod|qa)$")
 @router.get("/api/stacks/{repo_name}/env/secrets")
 async def get_stack_env_secrets(repo_name: str, env: str = _SECRET_ENV_QUERY):
     """List the stack's Docker secrets on the cluster (names only)."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
-    deployer = StackDeployer(api.settings.github, None)
+    deployer = StackDeployer(app_state.settings.github, None)
     success, result = await deployer.list_stack_secrets(repo_name, env=env)
     if not success or not isinstance(result, dict):
         raise HTTPException(status_code=500, detail=result)
@@ -381,10 +381,10 @@ async def get_stack_env_secrets(repo_name: str, env: str = _SECRET_ENV_QUERY):
 async def delete_stack_env_secret(repo_name: str, secret_name: str, request: Request,
                                   env: str = _SECRET_ENV_QUERY):
     """Remove one of the stack's Docker secrets so the next deploy recreates it."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
-    deployer = StackDeployer(api.settings.github, None)
+    deployer = StackDeployer(app_state.settings.github, None)
     success, message = await deployer.remove_stack_secret(repo_name, secret_name, env=env)
     if not success:
         raise HTTPException(status_code=400, detail=message)
@@ -410,7 +410,7 @@ async def get_stacks_deployed_tags():
     """Get deployed image tags and latest built tags for all stacks."""
     global _deployed_tags_cache, _deployed_tags_cache_time
 
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         raise HTTPException(status_code=400, detail="GitHub integration not configured")
 
     # Return cached result if fresh enough
@@ -419,8 +419,8 @@ async def get_stacks_deployed_tags():
         # A copy: the MCP tool calls this directly and must not reach the cache.
         return {key: dict(tags) for key, tags in _deployed_tags_cache.items()}
 
-    repos = await api.github_service.get_starred_repos()
-    deployer = StackDeployer(api.settings.github, None)
+    repos = await app_state.github_service.get_starred_repos()
+    deployer = StackDeployer(app_state.settings.github, None)
 
     # Fetch all deployed tags in a single SSH command (avoids concurrent SSH issues).
     # Returns both production and QA stack tags ("qa-<stack>_*" services).
@@ -430,7 +430,7 @@ async def get_stacks_deployed_tags():
 
     # Fetch latest built tags from GitHub in parallel
     async def get_latest(repo):
-        return repo["name"], await api.github_service.get_latest_tag(repo["owner"], repo["name"])
+        return repo["name"], await app_state.github_service.get_latest_tag(repo["owner"], repo["name"])
 
     latest_results = await asyncio.gather(*[get_latest(r) for r in repos])
 
@@ -447,15 +447,15 @@ async def get_stacks_deployed_tags():
 @router.get("/api/stacks/buildable")
 async def get_stacks_buildable(refresh: bool = Query(default=False)) -> Dict[str, bool]:
     """Return which stacks have build: directives in their docker-compose.swarm.yml."""
-    if not api.github_service.is_configured():
+    if not app_state.github_service.is_configured():
         return {}
     # Copies: the cache is shared with the pipeline chain, so the caller gets
     # its own dict (the values are bools, a shallow copy is enough).
-    if api._buildable_cache and not refresh:
-        return dict(api._buildable_cache)
-    api._buildable_cache.clear()
-    repos = await api.github_service.get_starred_repos()
-    deployer, _ = api._get_deployer_and_host()
+    if app_state._buildable_cache and not refresh:
+        return dict(app_state._buildable_cache)
+    app_state._buildable_cache.clear()
+    repos = await app_state.github_service.get_starred_repos()
+    deployer, _ = pipeline_runner._get_deployer_and_host()
     for repo in repos:
         name = repo["name"]
         ssh_url = repo.get("ssh_url", "")
@@ -463,9 +463,9 @@ async def get_stacks_buildable(refresh: bool = Query(default=False)) -> Dict[str
             # Update local clone so newly added build: directives are detected
             if ssh_url:
                 await deployer._ensure_repo_cloned(name, ssh_url)
-            api._buildable_cache[name] = await deployer.has_build_config(name)
+            app_state._buildable_cache[name] = await deployer.has_build_config(name)
         except Exception as e:
             logger.warning("Failed to check build config, assuming buildable",
                            repo=name, error=str(e))
-            api._buildable_cache[name] = True
-    return dict(api._buildable_cache)
+            app_state._buildable_cache[name] = True
+    return dict(app_state._buildable_cache)

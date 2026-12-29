@@ -1,7 +1,7 @@
 """GitHub push webhook: signature check, replay protection and payload parsing.
 
-The HTTP route lives in ``backend.api`` (``POST /api/webhooks/github``) because
-it must reach the same de-duplicated pipeline entry point as the auto-build
+The HTTP route (``POST /api/webhooks/github``) lives in
+``backend.routes.webhooks`` because it must reach the same de-duplicated pipeline entry point as the auto-build
 poller.  Everything here is pure and side-effect free so it can be unit tested
 without the app:
 

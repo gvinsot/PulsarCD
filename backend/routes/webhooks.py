@@ -5,12 +5,8 @@ this route only maps a verified push onto _auto_build_commit, the auto-build
 entry point shared with the poller (pipeline_runner).  The auth middleware
 lets this exact route through without a session (_WEBHOOK_ROUTES).
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
-
-Tests patch _webhook_deliveries, _WEBHOOK_LISTING_RETRY_DELAYS and
-_WEBHOOK_MAX_PAYLOAD_BYTES on backend.api, so those are read through it as
-well.
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 import asyncio
@@ -23,6 +19,7 @@ from fastapi.responses import JSONResponse
 
 from .. import run_history
 from ..github_webhook import (
+    MAX_PAYLOAD_BYTES as _WEBHOOK_MAX_PAYLOAD_BYTES,
     ZERO_SHA as _ZERO_SHA,
     DeliveryCache,
     PushEvent,
@@ -36,7 +33,7 @@ from ..pipeline_runner import (
     _github_webhook_secret,
     _sha_already_handled,
 )
-from .. import api
+from .. import app_state
 
 logger = structlog.get_logger()
 
@@ -75,20 +72,20 @@ async def _read_pushed_head(owner: str, name: str, sha: str) -> Optional[dict]:
     listing never caught up.
     """
     seen_head = None
-    for delay in api._WEBHOOK_LISTING_RETRY_DELAYS:
+    for delay in _WEBHOOK_LISTING_RETRY_DELAYS:
         if delay:
             await asyncio.sleep(delay)
-        if (api._auto_build_state.get(name) or {}).get("last_sha") != sha:
+        if (app_state._auto_build_state.get(name) or {}).get("last_sha") != sha:
             return None
-        api.github_service.invalidate_repo_cache(owner, name)
+        app_state.github_service.invalidate_repo_cache(owner, name)
         # Same arguments (and so the same cache entry) as the commit read
         # inside get_untagged_commits, so both describe one listing.
-        commits_data = await api.github_service.get_repo_commits(owner, name, per_page=20)
+        commits_data = await app_state.github_service.get_repo_commits(owner, name, per_page=20)
         commits = commits_data.get("commits") or []
         seen_head = commits[0].get("sha") if commits else None
         if seen_head != sha:
             continue
-        untagged_data = await api.github_service.get_untagged_commits(owner, name, limit=20)
+        untagged_data = await app_state.github_service.get_untagged_commits(owner, name, limit=20)
         untagged = untagged_data.get("untagged_commits") or []
         if untagged and untagged[0].get("sha") != sha:
             continue
@@ -111,7 +108,7 @@ async def _run_webhook_build(owner: str, name: str, ssh_url: str, sha: str,
     except Exception as e:
         logger.error("Webhook-triggered build failed", repo=name, sha=sha[:7], error=str(e))
         # Nothing was started: hand the commit back to the poller.
-        state = api._auto_build_state.get(name) or {}
+        state = app_state._auto_build_state.get(name) or {}
         if state.get("last_sha") == sha and not state.get("building"):
             if old_sha:
                 state["last_sha"] = old_sha
@@ -134,7 +131,7 @@ async def _handle_github_push(push: PushEvent) -> dict:
     def ignored(reason: str) -> dict:
         return {"status": "ignored", "reason": reason, "repo": push.full_name}
 
-    if not api.github_service or not api.github_service.is_configured():
+    if not app_state.github_service or not app_state.github_service.is_configured():
         return ignored("GitHub integration is not configured")
     if push.deleted:
         return ignored("ref was deleted")
@@ -143,7 +140,7 @@ async def _handle_github_push(push: PushEvent) -> dict:
     if not push.is_default_branch:
         return ignored(f"push to '{push.branch}', not the default branch")
 
-    repos = await api.github_service.get_starred_repos()
+    repos = await app_state.github_service.get_starred_repos()
     wanted = push.full_name.lower()
     tracked = next((r for r in repos if (r.get("full_name") or "").lower() == wanted), None)
     if tracked is None:
@@ -151,7 +148,7 @@ async def _handle_github_push(push: PushEvent) -> dict:
 
     # Owner, name and clone URL come from our own repo listing, not the payload.
     owner, name, ssh_url = tracked["owner"], tracked["name"], tracked["ssh_url"]
-    state = api._auto_build_state.setdefault(name, {"building": False})
+    state = app_state._auto_build_state.setdefault(name, {"building": False})
     if _sha_already_handled(state, push.after):
         return ignored("commit already handled")
 
@@ -191,10 +188,10 @@ async def github_webhook_endpoint(request: Request):
         raise HTTPException(status_code=404, detail="Not Found")
 
     declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > api._WEBHOOK_MAX_PAYLOAD_BYTES:
+    if declared.isdigit() and int(declared) > _WEBHOOK_MAX_PAYLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Payload too large")
     body = await request.body()
-    if len(body) > api._WEBHOOK_MAX_PAYLOAD_BYTES:
+    if len(body) > _WEBHOOK_MAX_PAYLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Payload too large")
 
     if not _verify_webhook_signature(secret, body, request.headers.get("X-Hub-Signature-256")):
@@ -207,7 +204,7 @@ async def github_webhook_endpoint(request: Request):
     delivery = request.headers.get("X-GitHub-Delivery", "").strip()
     if not delivery:
         raise HTTPException(status_code=400, detail="Missing X-GitHub-Delivery header")
-    if not api._webhook_deliveries.check_and_add(delivery):
+    if not _webhook_deliveries.check_and_add(delivery):
         logger.info("GitHub webhook delivery already processed", delivery=delivery,
                     github_event=event)
         return {"status": "duplicate", "delivery": delivery}
@@ -233,7 +230,7 @@ async def github_webhook_endpoint(request: Request):
         result = await _handle_github_push(push)
     except Exception:
         # Let GitHub's redelivery of this id through: nothing was claimed.
-        api._webhook_deliveries.discard(delivery)
+        _webhook_deliveries.discard(delivery)
         raise
     result["delivery"] = delivery
     logger.info("GitHub push webhook processed", delivery=delivery, ref=push.ref,

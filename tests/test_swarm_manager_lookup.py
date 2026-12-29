@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-import backend.api as api_module
+from backend import app_state, pipeline_runner
 from backend.auth import create_token
 from backend.config import HostConfig, find_swarm_manager
 from backend.routes import terminal
@@ -22,13 +22,13 @@ def _host(name, manager=False):
 @pytest.fixture
 def hosts(client):
     """Swap settings.hosts for the test and restore it afterwards."""
-    original = api_module.settings.hosts
+    original = app_state.settings.hosts
 
     def _set(value):
-        api_module.settings.hosts = value
+        app_state.settings.hosts = value
 
     yield _set
-    api_module.settings.hosts = original
+    app_state.settings.hosts = original
 
 
 class TestFindSwarmManager:
@@ -59,12 +59,12 @@ class TestPipelineCaller:
         hosts([manager])
         with patch("backend.pipeline_runner.find_swarm_manager",
                    wraps=find_swarm_manager) as spy:
-            assert api_module._get_swarm_manager_host() == "mgr"
-        spy.assert_called_once_with(api_module.settings.hosts)
+            assert pipeline_runner._get_swarm_manager_host() == "mgr"
+        spy.assert_called_once_with(app_state.settings.hosts)
 
     def test_single_unflagged_host_is_not_a_manager(self, hosts):
         hosts([_host("solo")])
-        assert api_module._get_swarm_manager_host() is None
+        assert pipeline_runner._get_swarm_manager_host() is None
 
 
 class TestTerminalCaller:
@@ -73,7 +73,7 @@ class TestTerminalCaller:
         with patch("backend.routes.terminal.find_swarm_manager",
                    wraps=find_swarm_manager) as spy:
             assert terminal._find_swarm_manager_config().name == "solo"
-        spy.assert_called_once_with(api_module.settings.hosts,
+        spy.assert_called_once_with(app_state.settings.hosts,
                                     fallback_to_only_host=True)
 
     def test_flagged_manager_is_chosen(self, hosts):
@@ -86,7 +86,7 @@ class TestTerminalCaller:
 
     def test_websocket_refuses_to_pick_an_arbitrary_host(self, client, hosts):
         hosts([_host("first"), _host("second")])
-        token = create_token("alice", api_module.settings.auth.jwt_secret, 1, role="admin")
+        token = create_token("alice", app_state.settings.auth.jwt_secret, 1, role="admin")
         async def _shell(websocket, *args):
             # Stand-in for a real shell: say so and hang up, so a regression
             # fails the assertion below instead of blocking receive_text.

@@ -141,7 +141,7 @@ async def _is_reachable(deployer, address: str) -> bool:
 
 
 def _running_jobs(label: str) -> int:
-    from .api import _background_actions
+    from .app_state import _background_actions
     return sum(
         1 for a in _background_actions.values()
         if a.status == "running" and a.action_type in ("build", "test")

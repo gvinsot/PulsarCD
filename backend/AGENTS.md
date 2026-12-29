@@ -1,9 +1,12 @@
 # Backend
 
-- `api.py` assemble l'application, son lifespan et ses services partagés.
-  Ajouter les endpoints dans le module de domaine de `routes/` ; reprendre la
-  façon dont les routes voisines accèdent aux services pour éviter les imports
-  circulaires. Les routes preview, notifications et historique ont aussi leurs
+- `api.py` assemble l'application (middlewares, routeurs, montages) ; seul
+  `main.py` le charge, aucun autre module de `backend/` ne doit l'importer.
+  `app_state.py` porte les services, registres et caches partagés, que
+  `lifespan.py` initialise et ferme. Lire l'état par `app_state.<nom>` au moment
+  de l'appel, et le remplacer dans les tests sur `backend.app_state`. Une
+  fonction se patche dans le module où l'appelant la lit, pas sur `backend.api`.
+  Ajouter les endpoints dans le module de domaine de `routes/`. Les routes preview, notifications et historique ont aussi leurs
   modules dédiés à la racine de `backend/`.
 - Pour une route nouvelle ou modifiée, vérifier la politique centrale dans
   `auth_middleware.py` et tester les rôles non authentifié, viewer et admin

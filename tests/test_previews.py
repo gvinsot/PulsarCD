@@ -344,8 +344,8 @@ class TestRoutes:
 
     def test_viewer_cannot_tear_down(self, client, preview_manager):
         from backend.auth import create_token
-        import backend.api as api_module
-        token = create_token("roletest", api_module.settings.auth.jwt_secret, 1, role="viewer")
+        from backend import app_state
+        token = create_token("roletest", app_state.settings.auth.jwt_secret, 1, role="viewer")
         resp = client.delete("/api/previews/pv-main-shop", headers={"Authorization": f"Bearer {token}"})
         assert resp.status_code == 403
 

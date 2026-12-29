@@ -439,9 +439,9 @@ class TestAdminApi:
         assert client.post("/api/admin/notifications/test").status_code == 401
 
     def test_viewer_is_forbidden(self, client):
-        import backend.api as api_module
+        from backend import app_state
         from backend.auth import create_token
-        token = create_token("viewer1", api_module.settings.auth.jwt_secret, 1, role="viewer")
+        token = create_token("viewer1", app_state.settings.auth.jwt_secret, 1, role="viewer")
         headers = {"Authorization": f"Bearer {token}"}
         assert client.get("/api/admin/notifications", headers=headers).status_code == 403
         assert client.post("/api/admin/notifications/test", headers=headers).status_code == 403
@@ -467,22 +467,22 @@ class TestCancelledActions:
     ACTION_ID = "act-notify-1"
 
     def _set(self, **ids):
-        import backend.api as api_module
-        with patch.object(api_module, "pipeline_state"), \
-                patch.object(api_module.notifier, "notify_pipeline_stage") as notify:
-            api_module._set_pipeline("app", "test", "failed", "1.0", **ids)
+        from backend import app_state, pipeline_runner
+        with patch.object(app_state, "pipeline_state"), \
+                patch.object(pipeline_runner.notifier, "notify_pipeline_stage") as notify:
+            pipeline_runner._set_pipeline("app", "test", "failed", "1.0", **ids)
         return notify
 
     def _action(self, cancelled):
-        import backend.api as api_module
-        action = api_module.BackgroundAction(self.ACTION_ID, "test", "app")
+        from backend import app_state, background_actions
+        action = background_actions.BackgroundAction(self.ACTION_ID, "test", "app")
         if cancelled:
             action.cancel_event.set()
-        api_module._background_actions[action.id] = action
+        app_state._background_actions[action.id] = action
 
     def teardown_method(self):
-        import backend.api as api_module
-        api_module._background_actions.pop(self.ACTION_ID, None)
+        from backend import app_state
+        app_state._background_actions.pop(self.ACTION_ID, None)
 
     def test_cancelled_action_is_not_notified(self):
         self._action(cancelled=True)

@@ -5,13 +5,14 @@ from unittest.mock import patch
 
 import pytest
 
-import backend.api as api_module
+from backend import app_state
+from backend.routes import security as security_routes
 from backend import ip_blocklist as bl
 from backend.auth import create_token
 
 
 def _headers(role: str = "admin", username: str = "blocktest") -> dict:
-    token = create_token(username, api_module.settings.auth.jwt_secret, 1, role=role)
+    token = create_token(username, app_state.settings.auth.jwt_secret, 1, role=role)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -23,9 +24,9 @@ def store(tmp_path):
 @pytest.fixture
 def empty_blocklist(client):
     """Leave the shared store as it was found, whatever a test put in it."""
-    yield api_module.ip_blocklist
-    api_module.ip_blocklist._entries.clear()
-    api_module.ip_blocklist._save()
+    yield app_state.ip_blocklist
+    app_state.ip_blocklist._entries.clear()
+    app_state.ip_blocklist._save()
 
 
 class TestNormalizeTarget:
@@ -245,20 +246,20 @@ class TestBlocklistApi:
 
     def test_the_callers_own_address_is_refused(self, client, empty_blocklist):
         """Blocking it would take the unblock button away with it."""
-        with patch.object(api_module, "_client_address", return_value="45.9.12.7"):
+        with patch.object(security_routes, "_client_address", return_value="45.9.12.7"):
             resp = client.post("/api/security/blocklist", json={"ip": "45.9.12.7"},
                                headers=_headers())
         assert resp.status_code == 400
         assert "lock you out" in resp.json()["detail"]
 
     def test_a_range_covering_the_callers_own_address_is_refused(self, client, empty_blocklist):
-        with patch.object(api_module, "_client_address", return_value="103.4.8.17"):
+        with patch.object(security_routes, "_client_address", return_value="103.4.8.17"):
             resp = client.post("/api/security/blocklist", json={"ip": "103.4.8.0/24"},
                                headers=_headers())
         assert resp.status_code == 400
 
     def test_an_unrelated_caller_address_does_not_block_the_request(self, client, empty_blocklist):
-        with patch.object(api_module, "_client_address", return_value="10.0.0.5"):
+        with patch.object(security_routes, "_client_address", return_value="10.0.0.5"):
             resp = client.post("/api/security/blocklist", json={"ip": "45.9.12.7"},
                                headers=_headers())
         assert resp.status_code == 200
@@ -294,7 +295,7 @@ class TestBlocklistApi:
         client.post("/api/security/blocklist", json={"ip": "45.9.12.7"}, headers=_headers())
         client.post("/api/security/blocklist", json={"ip": "103.4.8.0/24"}, headers=_headers())
 
-        with patch.object(api_module.logstore, "get_security_overview",
+        with patch.object(app_state.logstore, "get_security_overview",
                           AsyncMock(return_value=payload)):
             ips = client.get("/api/security/overview", headers=_headers()).json()["ips"]
 
@@ -308,38 +309,38 @@ class TestTraefikConfigEndpoint:
     PATH = "/api/security/waf/traefik-config"
 
     def test_without_an_edge_key_the_endpoint_is_closed(self, client):
-        with patch.object(api_module.settings.auth, "edge_key", ""):
+        with patch.object(app_state.settings.auth, "edge_key", ""):
             resp = client.get(self.PATH)
         assert resp.status_code == 503
 
     def test_a_session_token_is_not_an_edge_key(self, client):
         """The route authenticates the proxy, never a signed-in user."""
-        with patch.object(api_module.settings.auth, "edge_key", "k" * 32):
+        with patch.object(app_state.settings.auth, "edge_key", "k" * 32):
             resp = client.get(self.PATH, headers=_headers())
         assert resp.status_code == 401
 
     def test_wrong_and_missing_keys(self, client):
-        with patch.object(api_module.settings.auth, "edge_key", "k" * 32):
+        with patch.object(app_state.settings.auth, "edge_key", "k" * 32):
             assert client.get(self.PATH).status_code == 401
             assert client.get(self.PATH, headers={"Authorization": "Bearer nope"}
                               ).status_code == 401
 
     def test_serves_the_blocklist(self, client, empty_blocklist):
         client.post("/api/security/blocklist", json={"ip": "45.9.12.7"}, headers=_headers())
-        with patch.object(api_module.settings.auth, "edge_key", "k" * 32):
+        with patch.object(app_state.settings.auth, "edge_key", "k" * 32):
             resp = client.get(self.PATH, headers={"Authorization": f"Bearer {'k' * 32}"})
         assert resp.status_code == 200
         assert resp.json()["http"]["routers"][bl.ROUTER_NAME]["rule"] == "ClientIP(`45.9.12.7`)"
 
     def test_an_empty_blocklist_still_answers(self, client, empty_blocklist):
-        with patch.object(api_module.settings.auth, "edge_key", "k" * 32):
+        with patch.object(app_state.settings.auth, "edge_key", "k" * 32):
             resp = client.get(self.PATH, headers={"Authorization": f"Bearer {'k' * 32}"})
         assert resp.status_code == 200
         assert resp.json() == {}
 
     def test_uninitialized_store_returns_a_valid_empty_configuration(self, client):
-        with patch.object(api_module.settings.auth, "edge_key", "k" * 32), \
-                patch.object(api_module, "ip_blocklist", None):
+        with patch.object(app_state.settings.auth, "edge_key", "k" * 32), \
+                patch.object(app_state, "ip_blocklist", None):
             resp = client.get(self.PATH, headers={"Authorization": f"Bearer {'k' * 32}"})
         assert resp.status_code == 200
         assert resp.json() == {}

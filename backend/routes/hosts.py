@@ -1,7 +1,7 @@
 """Host endpoints (/api/hosts/*): list, metrics and host actions.
 
-App state is read from backend.api at call time, as ``api.<name>`` (see
-backend/routes/__init__.py).
+App state is read from backend.app_state at call time, as ``app_state.<name>``
+(see backend/routes/__init__.py).
 """
 
 import asyncio
@@ -10,7 +10,7 @@ from typing import Any, Dict, List
 import structlog
 from fastapi import APIRouter, HTTPException, Request
 
-from .. import api
+from .. import app_state
 from ..models import HostInfo
 
 logger = structlog.get_logger()
@@ -42,10 +42,10 @@ async def list_hosts(request: Request) -> List[Dict[str, Any]]:
             entry["username"] = config.username
         return entry
 
-    configured_names = {h.name for h in api.settings.hosts}
-    result = [_entry(host.name, host, False) for host in api.settings.hosts]
+    configured_names = {h.name for h in app_state.settings.hosts}
+    result = [_entry(host.name, host, False) for host in app_state.settings.hosts]
     # Add discovered swarm nodes as hosts (so they appear in host list and Containers tab)
-    for name, client in api.collector.clients.items():
+    for name, client in app_state.collector.clients.items():
         if name not in configured_names:
             result.append(_entry(name, client.config, True))
     return result
@@ -64,13 +64,13 @@ async def get_hosts_metrics() -> Dict[str, Dict[str, Any]]:
     hostname, the one its agent reports under (see
     Collector.metrics_host_names).
     """
-    names = api.collector.metrics_host_names()
+    names = app_state.collector.metrics_host_names()
     stored = sorted({name for candidates in names.values() for name in candidates})
 
     async def _latest(name: str):
         # One host failing must not hide the others.
         try:
-            return await api.logstore.get_latest_host_metrics(name)
+            return await app_state.logstore.get_latest_host_metrics(name)
         except Exception as e:
             logger.error("Failed to get host metrics", host=name, error=str(e))
             return None
@@ -87,7 +87,7 @@ async def get_hosts_metrics() -> Dict[str, Dict[str, Any]]:
 @router.get("/api/hosts/{host_name}/info", response_model=HostInfo)
 async def get_host_info(host_name: str) -> HostInfo:
     """On-demand inventory; admin-only like other infrastructure details."""
-    client = api.collector.clients.get(host_name)
+    client = app_state.collector.clients.get(host_name)
     if not client:
         raise HTTPException(status_code=404, detail="Host not found")
     try:
@@ -112,7 +112,7 @@ async def execute_host_action(host_name: str, request: Dict[str, str]) -> Dict[s
     if action not in ("reboot", "shutdown"):
         raise HTTPException(status_code=400, detail="Invalid action. Must be 'reboot' or 'shutdown'")
     
-    client = api.collector.clients.get(host_name)
+    client = app_state.collector.clients.get(host_name)
     if not client:
         raise HTTPException(status_code=404, detail=f"Host '{host_name}' not found")
     
